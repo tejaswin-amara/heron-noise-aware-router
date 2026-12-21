@@ -35,7 +35,7 @@ def _assert_statevector_equivalent(
 def test_heron_patch_has_real_cycle_and_error_contrast() -> None:
     patch = build_heron_patch(patch_size=12)
     assert patch.graph.number_of_nodes() == 12
-    assert patch.graph.number_of_edges() >= 12  # guaranteed heavy-hex cycle
+    assert patch.graph.number_of_edges() >= 12
     errs = [d["error"] for _, _, d in patch.graph.edges(data=True)]
     assert max(errs) > min(errs) > 0.0
 

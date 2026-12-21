@@ -41,13 +41,18 @@ def load_heron_backend(use_live: bool = False):
 def _extract_full_graph(backend) -> tuple[nx.Graph, dict[int, float], dict[int, float]]:
     target = backend.target
     g = nx.Graph()
-    cz_props = target["cz"]
+    cz_props = target["cz"] if "cz" in target else {}
     for (u, v), prop in cz_props.items():
         err = float(prop.error) if (prop is not None and prop.error is not None) else 0.01
         err = min(max(err, 1e-5), 0.49)
         if g.has_edge(u, v):
             err = min(err, g[u][v]["error"])
         g.add_edge(u, v, error=err, weight=-math.log(1.0 - err))
+
+    # Ensure isolated qubits from coupling_map are present if cz props were sparse
+    if g.number_of_nodes() == 0 and target.coupling_map is not None:
+        for u, v in target.coupling_map.get_edges():
+            g.add_edge(u, v, error=0.01, weight=-math.log(0.99))
 
     ro_err: dict[int, float] = {}
     sx_err: dict[int, float] = {}
@@ -130,11 +135,7 @@ def _assemble_patch(
 
 
 def build_heron_patch(backend=None, patch_size: int = 12) -> CalibratedPatch:
-    """Extract a connected heavy-hex cycle patch with maximal real CZ error contrast.
-
-    Heavy-hex girth is 12, so selecting the highest-variance 12-qubit cycle from
-    `nx.cycle_basis` guarantees alternative routing paths around noisy edges.
-    """
+    """Extract a connected heavy-hex cycle patch with maximal real CZ error contrast."""
     backend = backend or load_heron_backend(use_live=False)
     full_g, ro_map, sx_map = _extract_full_graph(backend)
 
@@ -164,7 +165,7 @@ def build_heron_patch(backend=None, patch_size: int = 12) -> CalibratedPatch:
             best_nodes = tuple(sorted(nodes))
 
     if best_nodes is None:
-        # shortcut: acyclic fallback; raise patch_size>=12 on heavy-hex for guaranteed cycles
+        # ponytail: acyclic fallback when patch_size < 12; upgrade to cycle-aware subgraph when cycle routing is needed
         best_nodes = tuple(sorted(list(nx.bfs_tree(full_g, next(iter(full_g.nodes))))[:patch_size]))
 
     remap = {old: i for i, old in enumerate(best_nodes)}

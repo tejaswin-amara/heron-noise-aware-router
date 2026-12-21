@@ -30,6 +30,8 @@ class RoutedResult:
 def select_noise_aware_layout(qc: QuantumCircuit, graph: nx.Graph) -> dict[int, int]:
     """Map highest-interaction virtual qubits onto the cleanest connected physical hub."""
     n = qc.num_qubits
+    if graph.number_of_nodes() < n:
+        raise ValueError(f"Patch has {graph.number_of_nodes()} qubits, need at least {n}")
     v_deg = {q: 0 for q in range(n)}
     for inst in qc.data:
         if len(inst.qubits) == 2:
@@ -51,9 +53,16 @@ def select_noise_aware_layout(qc: QuantumCircuit, graph: nx.Graph) -> dict[int, 
             for nbr in graph.neighbors(node)
             if nbr not in chosen
         }
+        if not candidates:
+            remaining = [node for node in graph.nodes if node not in chosen]
+            chosen.append(min(remaining))
+            continue
         next_p = min(
             candidates,
-            key=lambda c: min(graph[c][node]["weight"] for node in chosen if graph.has_edge(c, node)),
+            key=lambda c: min(
+                (graph[c][node]["weight"] for node in chosen if graph.has_edge(c, node)),
+                default=float("inf"),
+            ),
         )
         chosen.append(next_p)
     return dict(zip(v_order, chosen))
@@ -77,6 +86,8 @@ def _best_meeting_paths(
     for a, b, data in graph.edges(data=True):
         edge_w = data["weight"] if weight_key else 1.0
         for p, q in ((a, b), (b, a)):
+            if p not in lengths_u or q not in lengths_v:
+                continue
             pu, pv = paths_u[p], paths_v[q]
             if set(pu) & set(pv):
                 continue
@@ -152,7 +163,6 @@ def route_circuit(
             p0, p1 = v2p[v0], v2p[v1]
             if not graph.has_edge(p0, p1):
                 path_u, path_v = _best_meeting_paths(p0, p1, graph, weight_key)
-                # Paths are strictly vertex-disjoint; swapping along both moves v0->p and v1->q cleanly
                 for a, b in zip(path_u[:-1], path_u[1:]):
                     apply_swap(a, b)
                 for a, b in zip(path_v[:-1], path_v[1:]):

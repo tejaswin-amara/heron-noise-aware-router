@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -12,7 +13,7 @@ from qiskit.quantum_info import hellinger_fidelity
 from qiskit.transpiler import generate_preset_pass_manager
 from qiskit_aer import AerSimulator
 
-from src.calibration import CalibratedPatch, build_heron_patch, build_synthetic_topology
+from src.calibration import CalibratedPatch, build_heron_patch, build_synthetic_topology, load_heron_backend
 from src.router import route_circuit
 from src.workloads import build_qft_no_swaps, default_workloads
 
@@ -155,6 +156,64 @@ def run_topology_comparison(heron_patch: CalibratedPatch, shots: int = 4096) -> 
     return rows
 
 
+def run_ibm_hardware(
+    patch: CalibratedPatch,
+    qc: QuantumCircuit | None = None,
+    shots: int = 1024,
+    backend_name: str | None = None,
+    out_dir: Path | None = None,
+) -> dict:
+    """Submit a routed Heron-ISA circuit to IBM Quantum Cloud via SamplerV2."""
+    token = os.getenv("IBM_QUANTUM_TOKEN")
+    if not token:
+        raise RuntimeError("Set IBM_QUANTUM_TOKEN (and IBM_QUANTUM_INSTANCE) to run on IBM Quantum hardware.")
+
+    from qiskit_ibm_runtime import QiskitRuntimeService, SamplerV2
+
+    service = QiskitRuntimeService(
+        channel="ibm_cloud",
+        token=token,
+        instance=os.getenv("IBM_QUANTUM_INSTANCE"),
+    )
+    backend = service.backend(backend_name or os.getenv("IBM_QUANTUM_BACKEND", "ibm_marrakesh"))
+    workload = qc or build_qft_no_swaps(6)
+    res = route_circuit(workload, patch.graph, patch.target, mode="noise_aware")
+
+    # Map logical qubits to the selected physical patch indices on the live backend
+    n = len(res.final_layout)
+    hw_qc = QuantumCircuit(backend.num_qubits, n)
+    for inst in res.isa_circuit.data:
+        op = inst.operation
+        if op.name == "measure":
+            continue
+        phys_mapped = [patch.original_qubits[res.isa_circuit.find_bit(q).index] for q in inst.qubits]
+        hw_qc.append(op, phys_mapped)
+    for v_q, p_patch in res.final_layout.items():
+        hw_qc.measure(patch.original_qubits[p_patch], v_q)
+
+    sampler = SamplerV2(mode=backend)
+    job = sampler.run([hw_qc], shots=shots)
+    result = job.result()
+    pub_res = result[0]
+    creg_name = hw_qc.cregs[0].name
+    counts = getattr(pub_res.data, creg_name).get_counts()
+
+    record = {
+        "job_id": job.job_id(),
+        "backend": backend.name,
+        "workload": workload.name,
+        "shots": shots,
+        "patch_qubits": list(patch.original_qubits),
+        "swap_count": res.swap_count,
+        "cz_count": res.cz_count,
+        "counts": counts,
+    }
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / f"ibm_hw_{job.job_id()}.json").write_text(json.dumps(record, indent=2))
+    return record
+
+
 def format_markdown_table(rows: list[BenchmarkRow]) -> str:
     header = "| Workload | Topology | Strategy | CZ Gates | Depth | SWAPs | Compile (ms) | Noisy Fidelity |"
     sep = "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |"
@@ -172,11 +231,11 @@ def main() -> None:
     parser.add_argument("--shots", type=int, default=4096)
     parser.add_argument("--patch-size", type=int, default=12)
     parser.add_argument("--live", action="store_true", help="Pull live IBM Heron R2 calibration via env creds.")
+    parser.add_argument("--run-hw", action="store_true", help="Submit SamplerV2 job to IBM Quantum Cloud.")
+    parser.add_argument("--backend", type=str, default=None, help="Target IBM backend (default: ibm_marrakesh).")
     parser.add_argument("--plots", action="store_true", help="Generate 300-DPI PPT figures into results/.")
     parser.add_argument("--out", type=Path, default=Path("results"))
     args = parser.parse_args()
-
-    from src.calibration import load_heron_backend
 
     backend = load_heron_backend(use_live=args.live)
     patch = build_heron_patch(backend=backend, patch_size=args.patch_size)
@@ -204,6 +263,15 @@ def main() -> None:
         "topology_comparison": [asdict(r) for r in topo_rows],
     }
     (args.out / "benchmark_summary.json").write_text(json.dumps(payload, indent=2))
+
+    if args.run_hw:
+        hw_rec = run_ibm_hardware(
+            patch,
+            shots=min(args.shots, 2048),
+            backend_name=args.backend,
+            out_dir=args.out,
+        )
+        print(f"\nIBM Quantum Hardware Run complete: job_id={hw_rec['job_id']} backend={hw_rec['backend']}")
 
     if args.plots:
         from src.plots import generate_all_figures
