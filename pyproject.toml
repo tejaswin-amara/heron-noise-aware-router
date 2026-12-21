@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "heron-noise-aware-router"
+version = "0.1.0"
+description = "Calibration-weighted Dijkstra SWAP qubit router on real IBM Heron R2 heavy-hex calibration data."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "qiskit>=2.0.0,<3.0.0",
+    "qiskit-aer>=0.17.0",
+    "qiskit-ibm-runtime>=0.35.0",
+    "networkx>=3.2",
+    "numpy>=1.26",
+    "matplotlib>=3.8",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
