@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import matplotlib
@@ -8,6 +9,8 @@ import numpy as np
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.cm import ScalarMappable
+from matplotlib.colors import Normalize
 
 from src.benchmark import BenchmarkRow
 from src.calibration import CalibratedPatch
@@ -18,25 +21,34 @@ def plot_heron_patch_heatmap(patch: CalibratedPatch, out_path: Path) -> None:
     pos = nx.kamada_kawai_layout(patch.graph)
     edges = list(patch.graph.edges(data=True))
     errs = [d["error"] * 100.0 for _, _, d in edges]
+    vmin, vmax = min(errs), max(errs)
+    if math.isclose(vmin, vmax):
+        vmin, vmax = max(0.0, vmin - 0.1), vmax + 0.1
+    cmap = plt.cm.RdYlGn_r
+    norm = Normalize(vmin=vmin, vmax=vmax)
 
     nx.draw_networkx_nodes(patch.graph, pos, node_color="#1f2937", node_size=620, ax=ax)
     labels = {i: f"p{i}\n(q{patch.original_qubits[i]})" for i in patch.graph.nodes}
     nx.draw_networkx_labels(patch.graph, pos, labels=labels, font_color="white", font_size=7.5, ax=ax)
 
-    edge_coll = nx.draw_networkx_edges(
+    nx.draw_networkx_edges(
         patch.graph,
         pos,
         edgelist=[(u, v) for u, v, _ in edges],
         edge_color=errs,
-        edge_cmap=plt.cm.RdYlGn_r,
+        edge_cmap=cmap,
+        edge_vmin=vmin,
+        edge_vmax=vmax,
         width=4.0,
         ax=ax,
     )
     edge_labels = {(u, v): f"{d['error']*100:.2f}%" for u, v, d in edges}
     nx.draw_networkx_edge_labels(patch.graph, pos, edge_labels=edge_labels, font_size=7.5, ax=ax)
-    cbar = fig.colorbar(edge_coll, ax=ax, shrink=0.85)
+    sm = ScalarMappable(norm=norm, cmap=cmap)
+    sm.set_array([])
+    cbar = fig.colorbar(sm, ax=ax, shrink=0.85)
     cbar.set_label("Real Heron R2 CZ Error Rate (%)")
-    ax.set_title(f"Extracted 12-Qubit Heavy-Hex Ring ({patch.backend_name})")
+    ax.set_title(f"Extracted {patch.graph.number_of_nodes()}-Qubit Heavy-Hex Patch ({patch.backend_name})")
     ax.axis("off")
     fig.tight_layout()
     fig.savefig(out_path, dpi=300)
@@ -84,7 +96,9 @@ def plot_compiler_levels(rows: list[BenchmarkRow], out_path: Path, workload: str
         "Qiskit Preset L3",
         "Noise-Dijkstra + Hub Layout",
     ]
-    sub = {r.strategy: r for r in rows if r.workload == workload and r.strategy in order}
+    available = {r.workload for r in rows}
+    target_wl = workload if workload in available else next(iter(available), workload)
+    sub = {r.strategy: r for r in rows if r.workload == target_wl and r.strategy in order}
     labels = [s.replace("Qiskit Preset ", "") for s in order if s in sub]
     czs = [sub[s].cz_count for s in order if s in sub]
     depths = [sub[s].depth for s in order if s in sub]
@@ -97,7 +111,7 @@ def plot_compiler_levels(rows: list[BenchmarkRow], out_path: Path, workload: str
     ax1.set_xticks(x)
     ax1.set_xticklabels(labels, rotation=15, ha="right")
     ax1.set_ylabel("Count")
-    ax1.set_title(f"{workload}: Native CZ Count & Depth")
+    ax1.set_title(f"{target_wl}: Native CZ Count & Depth")
     ax1.legend(frameon=False)
     ax1.grid(axis="y", linestyle="--", alpha=0.4)
 
@@ -108,7 +122,7 @@ def plot_compiler_levels(rows: list[BenchmarkRow], out_path: Path, workload: str
     ax2.set_xticks(x)
     ax2.set_xticklabels(labels, rotation=15, ha="right")
     ax2.set_ylabel("Noisy Hellinger Fidelity")
-    ax2.set_title(f"{workload}: Compiler Optimization vs. Fidelity")
+    ax2.set_title(f"{target_wl}: Compiler Optimization vs. Fidelity")
     ax2.grid(axis="y", linestyle="--", alpha=0.4)
 
     fig.tight_layout()

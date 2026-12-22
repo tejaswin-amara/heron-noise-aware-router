@@ -1,12 +1,21 @@
 from __future__ import annotations
 
+import networkx as nx
 import numpy as np
 from qiskit import QuantumCircuit
 from qiskit.quantum_info import Statevector, hellinger_fidelity, partial_trace, state_fidelity
+from qiskit_ibm_runtime.fake_provider import FakeMarrakesh
 
-from src.benchmark import ideal_probs, noisy_probs_mapped, run_suite
+from src.benchmark import (
+    assert_isa_compliant,
+    ideal_probs,
+    lift_to_backend_isa,
+    noisy_probs_mapped,
+    run_ibm_hardware,
+    run_suite,
+)
 from src.calibration import _assemble_patch, build_heron_patch
-from src.router import route_circuit
+from src.router import route_circuit, select_noise_aware_layout
 from src.workloads import build_efficient_su2, build_qft_no_swaps, build_star_ghz
 
 
@@ -40,11 +49,22 @@ def test_heron_patch_has_real_cycle_and_error_contrast() -> None:
     assert max(errs) > min(errs) > 0.0
 
 
+def test_select_layout_ignores_isolated_nodes() -> None:
+    g = nx.Graph()
+    g.add_nodes_from(range(6))
+    for u, v in [(1, 2), (2, 3), (3, 4), (4, 5)]:
+        g.add_edge(u, v, error=0.01, weight=0.01005)
+    qc = build_star_ghz(4)
+    layout = select_noise_aware_layout(qc, g)
+    assert 0 not in layout.values()
+
+
 def test_heron_patch_routing_legality_and_exact_fidelity() -> None:
     patch = build_heron_patch(patch_size=12)
     for qc in (build_star_ghz(6), build_qft_no_swaps(6), build_efficient_su2(6, reps=1)):
         for mode in ("hop", "noise_aware"):
             res = route_circuit(qc, patch.graph, patch.target, mode=mode)
+            assert_isa_compliant(res.isa_circuit, patch.target)
             for inst in res.isa_circuit.data:
                 if len(inst.qubits) == 2:
                     u = res.isa_circuit.find_bit(inst.qubits[0]).index
@@ -52,6 +72,21 @@ def test_heron_patch_routing_legality_and_exact_fidelity() -> None:
                     assert patch.graph.has_edge(u, v)
                     assert inst.operation.name == "cz"
             _assert_statevector_equivalent(qc, res.isa_circuit, res.final_layout)
+
+
+def test_lift_to_backend_isa_passes_strict_156q_heron_target() -> None:
+    backend = FakeMarrakesh()
+    patch = build_heron_patch(backend=backend, patch_size=12)
+    qc = build_star_ghz(6)
+    res = route_circuit(qc, patch.graph, patch.target, mode="noise_aware")
+    hw_qc = lift_to_backend_isa(res, patch, backend.target)
+    assert hw_qc.num_qubits == backend.num_qubits
+    assert hw_qc.num_clbits == qc.num_qubits
+    assert_isa_compliant(hw_qc, backend.target)
+
+    dry = run_ibm_hardware(qc=qc, shots=512, dry_run=True)
+    assert dry["isa_validated"] is True
+    assert dry["backend"] == backend.name
 
 
 def test_noise_aware_beats_hop_bfs_on_degraded_bridge_hardware() -> None:
@@ -75,7 +110,7 @@ def test_noise_aware_beats_hop_bfs_on_degraded_bridge_hardware() -> None:
     assert na_res.swap_count > hop_res.swap_count
     assert na_res.estimated_log_fidelity > hop_res.estimated_log_fidelity
 
-    ideal = ideal_probs(qc, shots=8192)
+    ideal = ideal_probs(qc)
     hop_fid = hellinger_fidelity(ideal, noisy_probs_mapped(hop_res.isa_circuit, hop_res.final_layout, patch, shots=4096))
     na_fid = hellinger_fidelity(ideal, noisy_probs_mapped(na_res.isa_circuit, na_res.final_layout, patch, shots=4096))
     assert na_fid > hop_fid + 0.10

@@ -26,16 +26,38 @@ class CalibratedPatch:
     readout_errors: dict[int, float]
 
 
-def load_heron_backend(use_live: bool = False):
-    """Load FakeMarrakesh offline or live IBM Heron R2 when env credentials exist."""
-    if use_live and os.getenv("IBM_QUANTUM_TOKEN"):
-        service = QiskitRuntimeService(
-            channel="ibm_cloud",
-            token=os.environ["IBM_QUANTUM_TOKEN"],
-            instance=os.getenv("IBM_QUANTUM_INSTANCE"),
-        )
-        return service.backend(os.getenv("IBM_QUANTUM_BACKEND", "ibm_marrakesh"))
-    return FakeMarrakesh()
+def connect_ibm_service() -> QiskitRuntimeService:
+    """Connect to IBM Quantum Platform via env vars or a saved local account."""
+    token = os.getenv("IBM_QUANTUM_TOKEN") or os.getenv("QISKIT_IBM_TOKEN")
+    instance = os.getenv("IBM_QUANTUM_INSTANCE") or os.getenv("QISKIT_IBM_INSTANCE")
+    channel = (
+        os.getenv("IBM_QUANTUM_CHANNEL")
+        or os.getenv("QISKIT_IBM_CHANNEL")
+        or "ibm_quantum_platform"
+    )
+    if token:
+        kwargs: dict[str, str] = {"channel": channel, "token": token}
+        if instance:
+            kwargs["instance"] = instance
+        return QiskitRuntimeService(**kwargs)
+    return QiskitRuntimeService()
+
+
+def load_heron_backend(use_live: bool = False, backend_name: str | None = None):
+    """Load FakeMarrakesh offline or a live IBM Heron (CZ-native) backend."""
+    if not use_live:
+        return FakeMarrakesh()
+
+    service = connect_ibm_service()
+    requested = backend_name or os.getenv("IBM_QUANTUM_BACKEND")
+    if requested and requested.lower() != "auto":
+        return service.backend(requested)
+    return service.least_busy(
+        operational=True,
+        simulator=False,
+        min_num_qubits=12,
+        filters=lambda b: "cz" in b.target,
+    )
 
 
 def _extract_full_graph(backend) -> tuple[nx.Graph, dict[int, float], dict[int, float]]:
@@ -43,13 +65,14 @@ def _extract_full_graph(backend) -> tuple[nx.Graph, dict[int, float], dict[int, 
     g = nx.Graph()
     cz_props = target["cz"] if "cz" in target else {}
     for (u, v), prop in cz_props.items():
+        if prop is not None and prop.error is not None and float(prop.error) >= 0.5:
+            continue  # skip non-operational/faulty couplers reported with >=50% error
         err = float(prop.error) if (prop is not None and prop.error is not None) else 0.01
         err = min(max(err, 1e-5), 0.49)
         if g.has_edge(u, v):
             err = min(err, g[u][v]["error"])
         g.add_edge(u, v, error=err, weight=-math.log(1.0 - err))
 
-    # Ensure isolated qubits from coupling_map are present if cz props were sparse
     if g.number_of_nodes() == 0 and target.coupling_map is not None:
         for u, v in target.coupling_map.get_edges():
             g.add_edge(u, v, error=0.01, weight=-math.log(0.99))
@@ -138,20 +161,19 @@ def build_heron_patch(backend=None, patch_size: int = 12) -> CalibratedPatch:
     """Extract a connected heavy-hex cycle patch with maximal real CZ error contrast."""
     backend = backend or load_heron_backend(use_live=False)
     full_g, ro_map, sx_map = _extract_full_graph(backend)
+    if full_g.number_of_nodes() < patch_size:
+        raise ValueError(
+            f"Backend {backend.name} has only {full_g.number_of_nodes()} operational qubits, need {patch_size}"
+        )
 
     best_nodes: tuple[int, ...] | None = None
     best_spread = -1.0
-    for cycle in nx.cycle_basis(full_g):
+    for cycle in nx.minimum_cycle_basis(full_g):
         if len(cycle) > patch_size:
             continue
         nodes = list(cycle)
         while len(nodes) < patch_size:
-            frontier = [
-                nbr
-                for n in nodes
-                for nbr in full_g.neighbors(n)
-                if nbr not in nodes
-            ]
+            frontier = [nbr for n in nodes for nbr in full_g.neighbors(n) if nbr not in nodes]
             if not frontier:
                 break
             nodes.append(min(frontier))
@@ -166,7 +188,9 @@ def build_heron_patch(backend=None, patch_size: int = 12) -> CalibratedPatch:
 
     if best_nodes is None:
         # ponytail: acyclic fallback when patch_size < 12; upgrade to cycle-aware subgraph when cycle routing is needed
-        best_nodes = tuple(sorted(list(nx.bfs_tree(full_g, next(iter(full_g.nodes))))[:patch_size]))
+        largest_cc = max(nx.connected_components(full_g), key=len)
+        root = min(largest_cc)
+        best_nodes = tuple(sorted(list(nx.bfs_tree(full_g, root))[:patch_size]))
 
     remap = {old: i for i, old in enumerate(best_nodes)}
     edge_errors = [
