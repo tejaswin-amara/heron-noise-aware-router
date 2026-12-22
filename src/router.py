@@ -14,6 +14,8 @@ from qiskit.transpiler.passes import (
 
 from src.calibration import HERON_ISA
 
+_TWO_CZ_GATES = frozenset({"cp", "crx", "cry", "crz", "rxx", "ryy", "rzz"})
+
 
 @dataclass(frozen=True)
 class RoutedResult:
@@ -30,6 +32,8 @@ class RoutedResult:
 def select_noise_aware_layout(qc: QuantumCircuit, graph: nx.Graph) -> dict[int, int]:
     """Map highest-interaction virtual qubits onto the cleanest connected physical hub."""
     n = qc.num_qubits
+    if graph.number_of_nodes() < n:
+        raise ValueError(f"Patch has {graph.number_of_nodes()} qubits, need at least {n}")
     v_deg = {q: 0 for q in range(n)}
     for inst in qc.data:
         if len(inst.qubits) == 2:
@@ -39,10 +43,14 @@ def select_noise_aware_layout(qc: QuantumCircuit, graph: nx.Graph) -> dict[int, 
             v_deg[q1] += 1
     v_order = sorted(v_deg, key=lambda q: v_deg[q], reverse=True)
 
-    best_hub = min(
-        graph.nodes,
-        key=lambda p: sum(graph[p][nbr]["weight"] for nbr in graph.neighbors(p)) / max(graph.degree(p), 1),
-    )
+    def _hub_score(p: int) -> tuple[float, int, int]:
+        deg = graph.degree(p)
+        if deg == 0:
+            return (float("inf"), 0, p)
+        avg_w = sum(graph[p][nbr]["weight"] for nbr in graph.neighbors(p)) / deg
+        return (avg_w, -deg, p)
+
+    best_hub = min(graph.nodes, key=_hub_score)
     chosen = [best_hub]
     while len(chosen) < n:
         candidates = {
@@ -51,20 +59,31 @@ def select_noise_aware_layout(qc: QuantumCircuit, graph: nx.Graph) -> dict[int, 
             for nbr in graph.neighbors(node)
             if nbr not in chosen
         }
+        if not candidates:
+            remaining = [node for node in graph.nodes if node not in chosen]
+            chosen.append(min(remaining))
+            continue
         next_p = min(
             candidates,
-            key=lambda c: min(graph[c][node]["weight"] for node in chosen if graph.has_edge(c, node)),
+            key=lambda c: min(
+                (graph[c][node]["weight"] for node in chosen if graph.has_edge(c, node)),
+                default=float("inf"),
+            ),
         )
         chosen.append(next_p)
     return dict(zip(v_order, chosen))
 
 
 def _best_meeting_paths(
-    u: int, v: int, graph: nx.Graph, weight_key: str | None
+    u: int,
+    v: int,
+    graph: nx.Graph,
+    weight_key: str | None,
+    gate_cz_cost: float = 1.0,
 ) -> tuple[list[int], list[int]]:
     """Find vertex-disjoint shortest paths to an adjacent meeting edge (p, q).
 
-    Minimizes 3 * d_w(u, p) + 3 * d_w(v, q) + w(p, q), matching 3 CZs per SWAP.
+    Minimizes 3 * d_w(u, p) + 3 * d_w(v, q) + gate_cz_cost * w(p, q).
     """
     if graph.has_edge(u, v):
         return [u], [v]
@@ -77,10 +96,12 @@ def _best_meeting_paths(
     for a, b, data in graph.edges(data=True):
         edge_w = data["weight"] if weight_key else 1.0
         for p, q in ((a, b), (b, a)):
+            if p not in lengths_u or q not in lengths_v:
+                continue
             pu, pv = paths_u[p], paths_v[q]
             if set(pu) & set(pv):
                 continue
-            cost = 3.0 * lengths_u[p] + 3.0 * lengths_v[q] + edge_w
+            cost = 3.0 * lengths_u[p] + 3.0 * lengths_v[q] + gate_cz_cost * edge_w
             if cost < best_cost:
                 best_cost = cost
                 best_pair = (pu, pv)
@@ -88,6 +109,18 @@ def _best_meeting_paths(
     if best_pair is None:
         raise RuntimeError(f"Disconnected coupling graph between physical qubits {u} and {v}")
     return best_pair
+
+
+def _validate_layout(layout: dict[int, int], num_virtual: int, graph: nx.Graph) -> None:
+    expected = set(range(num_virtual))
+    if set(layout.keys()) != expected:
+        raise ValueError(f"initial_layout keys must be 0..{num_virtual - 1}, got {sorted(layout.keys())}")
+    phys = list(layout.values())
+    if len(set(phys)) != num_virtual:
+        raise ValueError("initial_layout must map virtual qubits to distinct physical qubits")
+    missing = [p for p in phys if p not in graph.nodes]
+    if missing:
+        raise ValueError(f"initial_layout physical qubits not in graph: {missing}")
 
 
 def route_circuit(
@@ -101,7 +134,7 @@ def route_circuit(
     if mode not in {"hop", "noise_aware"}:
         raise ValueError(f"Unsupported mode: {mode}")
 
-    base_qc = PassManager([Unroll3qOrMore()]).run(qc)
+    base_qc = PassManager([Unroll3qOrMore(target=target)]).run(qc)
     num_phys = graph.number_of_nodes()
     weight_key = "weight" if mode == "noise_aware" else None
 
@@ -113,6 +146,7 @@ def route_circuit(
         )
     else:
         v2p = dict(initial_layout)
+    _validate_layout(v2p, base_qc.num_qubits, graph)
 
     init_snapshot = dict(v2p)
     p2v = {p: v for v, p in v2p.items()}
@@ -150,9 +184,9 @@ def route_circuit(
         elif len(v_indices) == 2:
             v0, v1 = v_indices
             p0, p1 = v2p[v0], v2p[v1]
+            gate_cz_cost = 2.0 if op.name in _TWO_CZ_GATES else 1.0
             if not graph.has_edge(p0, p1):
-                path_u, path_v = _best_meeting_paths(p0, p1, graph, weight_key)
-                # Paths are strictly vertex-disjoint; swapping along both moves v0->p and v1->q cleanly
+                path_u, path_v = _best_meeting_paths(p0, p1, graph, weight_key, gate_cz_cost=gate_cz_cost)
                 for a, b in zip(path_u[:-1], path_u[1:]):
                     apply_swap(a, b)
                 for a, b in zip(path_v[:-1], path_v[1:]):
@@ -161,14 +195,14 @@ def route_circuit(
             if not graph.has_edge(p0, p1):
                 raise AssertionError(f"Routing invariant violated: ({p0}, {p1}) not an edge")
             routed.append(op, [p0, p1])
-            log_fid -= graph[p0][p1]["weight"]
+            log_fid -= gate_cz_cost * graph[p0][p1]["weight"]
         else:
             raise ValueError(f"Unexpected {len(v_indices)}-qubit gate after Unroll3qOrMore: {op.name}")
 
     isa_pm = PassManager(
         [
-            BasisTranslator(sel, target_basis=list(HERON_ISA)),
-            Optimize1qGatesDecomposition(basis=["rz", "sx", "x"]),
+            BasisTranslator(sel, target_basis=list(HERON_ISA), target=target),
+            Optimize1qGatesDecomposition(target=target),
         ]
     )
     isa_qc = isa_pm.run(routed)

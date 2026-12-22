@@ -7,14 +7,23 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from qiskit import QuantumCircuit
-from qiskit.primitives import StatevectorSampler
-from qiskit.quantum_info import hellinger_fidelity
-from qiskit.transpiler import generate_preset_pass_manager
+from qiskit.quantum_info import Statevector, hellinger_fidelity
+from qiskit.transpiler import Target, generate_preset_pass_manager
 from qiskit_aer import AerSimulator
 
-from src.calibration import CalibratedPatch, build_heron_patch, build_synthetic_topology
-from src.router import route_circuit
-from src.workloads import build_qft_no_swaps, default_workloads
+from src.calibration import (
+    CalibratedPatch,
+    build_heron_patch,
+    build_synthetic_topology,
+    load_heron_backend,
+)
+from src.router import RoutedResult, route_circuit
+from src.workloads import (
+    build_efficient_su2,
+    build_qft_no_swaps,
+    build_star_ghz,
+    default_workloads,
+)
 
 
 @dataclass(frozen=True)
@@ -29,13 +38,17 @@ class BenchmarkRow:
     noisy_fidelity: float
 
 
-def ideal_probs(qc: QuantumCircuit, shots: int = 8192) -> dict[str, float]:
-    meas_qc = qc.copy()
-    meas_qc.measure_all()
-    res = StatevectorSampler(seed=42).run([meas_qc], shots=shots).result()
-    counts = res[0].data.meas.get_counts()
-    total = sum(counts.values())
-    return {k: v / total for k, v in counts.items()}
+def ideal_probs(qc: QuantumCircuit, shots: int | None = None) -> dict[str, float]:
+    """Exact analytical measurement probabilities in little-endian bitstring order."""
+    del shots  # retained for backwards-compatible signature; exact statevector has zero shot noise
+    return {k: float(v) for k, v in Statevector.from_instruction(qc).probabilities_dict().items()}
+
+
+def _extract_final_layout(tqc: QuantumCircuit, num_virtual: int) -> dict[int, int]:
+    if tqc.layout is not None:
+        final_list = tqc.layout.final_index_layout(filter_ancillas=True)
+        return {v: p for v, p in enumerate(final_list)}
+    return {v: v for v in range(num_virtual)}
 
 
 def noisy_probs_mapped(
@@ -57,6 +70,56 @@ def noisy_probs_mapped(
     return {k: v / total for k, v in counts.items()}
 
 
+def assert_isa_compliant(qc: QuantumCircuit, target: Target) -> None:
+    """Preflight gate matching IBM Runtime's `is_isa_circuit` target validation."""
+    if target.num_qubits is not None and qc.num_qubits > target.num_qubits:
+        raise ValueError(
+            f"Circuit has {qc.num_qubits} qubits but target {target.description or ''} has {target.num_qubits}."
+        )
+    for inst in qc.data:
+        name = inst.operation.name
+        if name in {"barrier", "store"}:
+            continue
+        qargs = tuple(qc.find_bit(q).index for q in inst.qubits)
+        if not target.instruction_supported(name, qargs):
+            raise ValueError(f"Non-ISA instruction {name} on physical qubits {qargs}")
+
+
+def lift_to_backend_isa(
+    res: RoutedResult,
+    patch: CalibratedPatch,
+    backend_target: Target,
+    name: str | None = None,
+) -> QuantumCircuit:
+    """Lift a patch-routed ISA circuit onto full physical backend qubit indices."""
+    num_backend_qubits = backend_target.num_qubits
+    if num_backend_qubits is None:
+        raise ValueError("Backend target must specify num_qubits")
+
+    n_meas = len(res.final_layout)
+    hw_qc = QuantumCircuit(num_backend_qubits, n_meas, name=name or f"{res.isa_circuit.name}_hw")
+    hw_qc.global_phase = res.isa_circuit.global_phase
+
+    for inst in res.isa_circuit.data:
+        op = inst.operation
+        if op.name == "measure":
+            continue
+        phys_mapped = [patch.original_qubits[res.isa_circuit.find_bit(q).index] for q in inst.qubits]
+        if op.name == "cz" and len(phys_mapped) == 2:
+            q0, q1 = phys_mapped
+            if not backend_target.instruction_supported("cz", (q0, q1)) and backend_target.instruction_supported(
+                "cz", (q1, q0)
+            ):
+                phys_mapped = [q1, q0]
+        hw_qc.append(op, phys_mapped)
+
+    for v_q, p_patch in res.final_layout.items():
+        hw_qc.measure(patch.original_qubits[p_patch], v_q)
+
+    assert_isa_compliant(hw_qc, backend_target)
+    return hw_qc
+
+
 def run_suite(
     workloads: list[QuantumCircuit],
     patch: CalibratedPatch,
@@ -67,7 +130,7 @@ def run_suite(
     rows: list[BenchmarkRow] = []
 
     for qc in workloads:
-        ideal = ideal_probs(qc, shots=max(shots, 8192))
+        ideal = ideal_probs(qc)
         trivial = {i: i for i in range(qc.num_qubits)}
 
         for label, mode, init in [
@@ -99,11 +162,7 @@ def run_suite(
             )
             tqc = pm.run(qc)
             dt = (time.perf_counter() - t0) * 1000.0
-            if tqc.layout is not None:
-                final_list = tqc.layout.final_index_layout(filter_ancillas=True)
-                final_map = {v: p for v, p in enumerate(final_list)}
-            else:
-                final_map = {v: v for v in range(qc.num_qubits)}
+            final_map = _extract_final_layout(tqc, qc.num_qubits)
             noisy = noisy_probs_mapped(tqc, final_map, patch, shots=shots)
             ops = tqc.count_ops()
             rows.append(
@@ -124,7 +183,7 @@ def run_suite(
 def run_topology_comparison(heron_patch: CalibratedPatch, shots: int = 4096) -> list[BenchmarkRow]:
     """Compare 6-qubit QFT across Linear (6q), 2x3 Grid, and Heron R2 Heavy-Hex."""
     qft = build_qft_no_swaps(6)
-    ideal = ideal_probs(qft, shots=max(shots, 8192))
+    ideal = ideal_probs(qft)
     patches = [
         ("Linear (6q)", build_synthetic_topology("linear_6q")),
         ("2x3 Grid (6q)", build_synthetic_topology("grid_2x3")),
@@ -136,8 +195,7 @@ def run_topology_comparison(heron_patch: CalibratedPatch, shots: int = 4096) -> 
         pm = generate_preset_pass_manager(optimization_level=3, target=p.target, seed_transpiler=42)
         tqc = pm.run(qft)
         dt = (time.perf_counter() - t0) * 1000.0
-        final_list = tqc.layout.final_index_layout(filter_ancillas=True)
-        final_map = {v: phys for v, phys in enumerate(final_list)}
+        final_map = _extract_final_layout(tqc, qft.num_qubits)
         noisy = noisy_probs_mapped(tqc, final_map, p, shots=shots)
         ops = tqc.count_ops()
         rows.append(
@@ -153,6 +211,89 @@ def run_topology_comparison(heron_patch: CalibratedPatch, shots: int = 4096) -> 
             )
         )
     return rows
+
+
+def _select_hw_workload(kind: str, num_qubits: int = 6) -> QuantumCircuit:
+    builders = {
+        "star_ghz": lambda: build_star_ghz(num_qubits),
+        "qft": lambda: build_qft_no_swaps(num_qubits),
+        "efficient_su2": lambda: build_efficient_su2(num_qubits, reps=1, seed=42),
+    }
+    if kind not in builders:
+        raise ValueError(f"Unsupported hw workload: {kind}. Choose from {sorted(builders)}")
+    return builders[kind]()
+
+
+def run_ibm_hardware(
+    qc: QuantumCircuit | None = None,
+    shots: int = 1024,
+    backend_name: str | None = None,
+    patch_size: int = 12,
+    out_dir: Path | None = None,
+    dry_run: bool = False,
+) -> dict:
+    """Compile Hop-BFS and Noise-Dijkstra circuits onto a Heron backend and run 1 batched SamplerV2 job."""
+    backend = load_heron_backend(use_live=not dry_run, backend_name=backend_name)
+    patch = build_heron_patch(backend=backend, patch_size=patch_size)
+    workload = qc or build_star_ghz(6)
+    ideal = ideal_probs(workload)
+    trivial = {i: i for i in range(workload.num_qubits)}
+
+    hop_res = route_circuit(workload, patch.graph, patch.target, mode="hop", initial_layout=trivial)
+    na_res = route_circuit(workload, patch.graph, patch.target, mode="noise_aware", initial_layout=None)
+
+    hw_hop = lift_to_backend_isa(hop_res, patch, backend.target, name=f"{workload.name}_hop_hw")
+    hw_na = lift_to_backend_isa(na_res, patch, backend.target, name=f"{workload.name}_noise_aware_hw")
+
+    if dry_run:
+        record = {
+            "mode": "dry_run",
+            "backend": backend.name,
+            "workload": workload.name,
+            "shots": shots,
+            "patch_qubits": list(patch.original_qubits),
+            "isa_validated": True,
+            "hop_bfs": {"swaps": hop_res.swap_count, "cz_count": hop_res.cz_count, "depth": hw_hop.depth()},
+            "noise_aware": {"swaps": na_res.swap_count, "cz_count": na_res.cz_count, "depth": hw_na.depth()},
+        }
+        if out_dir is not None:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "ibm_hw_dry_run.json").write_text(json.dumps(record, indent=2))
+        return record
+
+    from qiskit_ibm_runtime import SamplerV2
+
+    sampler = SamplerV2(mode=backend)
+    job = sampler.run([hw_hop, hw_na], shots=shots)
+    result = job.result()
+
+    def _pub_summary(pub_res, hw_circ: QuantumCircuit, routed: RoutedResult) -> dict:
+        creg_name = hw_circ.cregs[0].name
+        counts = getattr(pub_res.data, creg_name).get_counts()
+        total = sum(counts.values())
+        probs = {k: v / total for k, v in counts.items()}
+        return {
+            "swaps": routed.swap_count,
+            "cz_count": routed.cz_count,
+            "depth": hw_circ.depth(),
+            "hw_fidelity": round(float(hellinger_fidelity(ideal, probs)), 4),
+            "counts": counts,
+        }
+
+    record = {
+        "mode": "live_hardware",
+        "job_id": job.job_id(),
+        "backend": backend.name,
+        "workload": workload.name,
+        "shots": shots,
+        "patch_qubits": list(patch.original_qubits),
+        "hop_bfs": _pub_summary(result[0], hw_hop, hop_res),
+        "noise_aware": _pub_summary(result[1], hw_na, na_res),
+    }
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / f"ibm_hw_{job.job_id()}.json").write_text(json.dumps(record, indent=2))
+    return record
 
 
 def format_markdown_table(rows: list[BenchmarkRow]) -> str:
@@ -171,14 +312,21 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Benchmark Noise-Aware Qubit Router on IBM Heron R2.")
     parser.add_argument("--shots", type=int, default=4096)
     parser.add_argument("--patch-size", type=int, default=12)
-    parser.add_argument("--live", action="store_true", help="Pull live IBM Heron R2 calibration via env creds.")
+    parser.add_argument("--live", action="store_true", help="Pull live IBM Heron calibration via env/saved creds.")
+    parser.add_argument("--run-hw", action="store_true", help="Submit batched Hop vs. Noise-Aware SamplerV2 job.")
+    parser.add_argument("--dry-run-hw", action="store_true", help="Validate full 156q ISA lift locally without QPU spend.")
+    parser.add_argument(
+        "--hw-workload",
+        choices=("star_ghz", "qft", "efficient_su2"),
+        default="star_ghz",
+        help="Workload to execute on IBM Quantum hardware (default: star_ghz).",
+    )
+    parser.add_argument("--backend", type=str, default=None, help="Target IBM backend name or 'auto' for least-busy Heron.")
     parser.add_argument("--plots", action="store_true", help="Generate 300-DPI PPT figures into results/.")
     parser.add_argument("--out", type=Path, default=Path("results"))
     args = parser.parse_args()
 
-    from src.calibration import load_heron_backend
-
-    backend = load_heron_backend(use_live=args.live)
+    backend = load_heron_backend(use_live=args.live, backend_name=args.backend)
     patch = build_heron_patch(backend=backend, patch_size=args.patch_size)
     errs = [d["error"] for _, _, d in patch.graph.edges(data=True)]
     print(
@@ -204,6 +352,28 @@ def main() -> None:
         "topology_comparison": [asdict(r) for r in topo_rows],
     }
     (args.out / "benchmark_summary.json").write_text(json.dumps(payload, indent=2))
+
+    if args.dry_run_hw or args.run_hw:
+        hw_qc = _select_hw_workload(args.hw_workload, num_qubits=6)
+        hw_rec = run_ibm_hardware(
+            qc=hw_qc,
+            shots=min(args.shots, 2048),
+            backend_name=args.backend,
+            patch_size=args.patch_size,
+            out_dir=args.out,
+            dry_run=args.dry_run_hw and not args.run_hw,
+        )
+        if hw_rec["mode"] == "dry_run":
+            print(
+                f"\nHardware ISA dry-run PASSED on {hw_rec['backend']} "
+                f"(Hop CZ={hw_rec['hop_bfs']['cz_count']}, Noise-Aware CZ={hw_rec['noise_aware']['cz_count']})"
+            )
+        else:
+            print(
+                f"\nIBM Quantum Hardware Run complete: job_id={hw_rec['job_id']} backend={hw_rec['backend']} | "
+                f"Hop-BFS fidelity={hw_rec['hop_bfs']['hw_fidelity']:.4f} vs "
+                f"Noise-Aware fidelity={hw_rec['noise_aware']['hw_fidelity']:.4f}"
+            )
 
     if args.plots:
         from src.plots import generate_all_figures

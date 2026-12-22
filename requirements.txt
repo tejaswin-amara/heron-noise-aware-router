@@ -1,6 +1,6 @@
 qiskit>=2.0.0,<3.0.0
 qiskit-aer>=0.17.0
-qiskit-ibm-runtime>=0.35.0
+qiskit-ibm-runtime>=0.40.0
 networkx>=3.2
 numpy>=1.26
 matplotlib>=3.8
