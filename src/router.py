@@ -17,6 +17,13 @@ from src.calibration import HERON_ISA
 _TWO_CZ_GATES = frozenset({"cp", "crx", "cry", "crz", "rxx", "ryy", "rzz"})
 
 
+def _gate_cz_cost(op_name: str) -> float:
+    """Native Heron CZ multiplicity for a 2-qubit operation."""
+    if op_name == "swap":
+        return 3.0
+    return 2.0 if op_name in _TWO_CZ_GATES else 1.0
+
+
 @dataclass(frozen=True)
 class RoutedResult:
     routed_circuit: QuantumCircuit
@@ -24,6 +31,7 @@ class RoutedResult:
     initial_layout: dict[int, int]  # virtual -> physical
     final_layout: dict[int, int]    # virtual -> physical after SWAPs
     swap_count: int
+    total_gates: int
     cz_count: int
     depth: int
     estimated_log_fidelity: float
@@ -41,7 +49,7 @@ def select_noise_aware_layout(qc: QuantumCircuit, graph: nx.Graph) -> dict[int, 
             q1 = qc.find_bit(inst.qubits[1]).index
             v_deg[q0] += 1
             v_deg[q1] += 1
-    v_order = sorted(v_deg, key=lambda q: v_deg[q], reverse=True)
+    v_order = sorted(v_deg, key=lambda q: (-v_deg[q], q))
 
     def _hub_score(p: int) -> tuple[float, int, int]:
         deg = graph.degree(p)
@@ -65,9 +73,12 @@ def select_noise_aware_layout(qc: QuantumCircuit, graph: nx.Graph) -> dict[int, 
             continue
         next_p = min(
             candidates,
-            key=lambda c: min(
-                (graph[c][node]["weight"] for node in chosen if graph.has_edge(c, node)),
-                default=float("inf"),
+            key=lambda c: (
+                min(
+                    (graph[c][node]["weight"] for node in chosen if graph.has_edge(c, node)),
+                    default=float("inf"),
+                ),
+                c,
             ),
         )
         chosen.append(next_p)
@@ -152,6 +163,7 @@ def route_circuit(
     p2v = {p: v for v, p in v2p.items()}
 
     routed = QuantumCircuit(num_phys, name=f"{qc.name}_{mode}")
+    routed.global_phase = base_qc.global_phase
     swap_count = 0
     log_fid = 0.0
 
@@ -184,7 +196,7 @@ def route_circuit(
         elif len(v_indices) == 2:
             v0, v1 = v_indices
             p0, p1 = v2p[v0], v2p[v1]
-            gate_cz_cost = 2.0 if op.name in _TWO_CZ_GATES else 1.0
+            gate_cz_cost = _gate_cz_cost(op.name)
             if not graph.has_edge(p0, p1):
                 path_u, path_v = _best_meeting_paths(p0, p1, graph, weight_key, gate_cz_cost=gate_cz_cost)
                 for a, b in zip(path_u[:-1], path_u[1:]):
@@ -207,12 +219,14 @@ def route_circuit(
     )
     isa_qc = isa_pm.run(routed)
     ops = isa_qc.count_ops()
+    total_gates = sum(int(v) for k, v in ops.items() if k not in {"barrier", "measure"})
     return RoutedResult(
         routed_circuit=routed,
         isa_circuit=isa_qc,
         initial_layout=init_snapshot,
         final_layout=dict(v2p),
         swap_count=swap_count,
+        total_gates=total_gates,
         cz_count=int(ops.get("cz", 0)),
         depth=int(isa_qc.depth()),
         estimated_log_fidelity=log_fid,

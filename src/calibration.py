@@ -225,3 +225,24 @@ def build_synthetic_topology(
     sx_map = {i: sx_error for i in range(n)}
     ro_map = {i: readout_error for i in range(n)}
     return _assemble_patch(kind, tuple(range(n)), edges, sx_map, ro_map)
+
+
+def build_uniform_control_patch(
+    patch: CalibratedPatch,
+    cz_error: float = 0.015,
+    sx_error: float = 0.001,
+    readout_error: float = 0.03,
+    name: str | None = None,
+) -> CalibratedPatch:
+    """Clone `patch` geometry under uniform synthetic errors for noise-controlled topology comparisons."""
+    n = patch.graph.number_of_nodes()
+    edges = [(u, v, cz_error) for u, v in patch.graph.edges()]
+    sx_map = {i: sx_error for i in range(n)}
+    ro_map = {i: readout_error for i in range(n)}
+    return _assemble_patch(
+        name or f"{patch.backend_name}_uniform",
+        patch.original_qubits,
+        edges,
+        sx_map,
+        ro_map,
+    )

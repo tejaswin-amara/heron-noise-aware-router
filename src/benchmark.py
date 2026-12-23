@@ -8,13 +8,15 @@ from pathlib import Path
 
 from qiskit import QuantumCircuit
 from qiskit.quantum_info import Statevector, hellinger_fidelity
-from qiskit.transpiler import Target, generate_preset_pass_manager
+from qiskit.transpiler import PassManager, Target, generate_preset_pass_manager
+from qiskit.transpiler.basepasses import AnalysisPass
 from qiskit_aer import AerSimulator
 
 from src.calibration import (
     CalibratedPatch,
     build_heron_patch,
     build_synthetic_topology,
+    build_uniform_control_patch,
     load_heron_backend,
 )
 from src.router import RoutedResult, route_circuit
@@ -27,15 +29,101 @@ from src.workloads import (
 
 
 @dataclass(frozen=True)
+class WorkloadBaseline:
+    workload: str
+    num_qubits: int
+    total_gates: int
+    two_q_gates: int
+    depth: int
+
+
+@dataclass(frozen=True)
+class StageRow:
+    workload: str
+    optimization_level: int
+    stage: str
+    total_gates: int
+    two_q_gates: int
+    cz_count: int
+    swap_count: int
+    depth: int
+
+
+@dataclass(frozen=True)
 class BenchmarkRow:
     workload: str
     topology: str
     strategy: str
+    total_gates: int
     cz_count: int
     depth: int
     swaps: int
+    final_layout: tuple[int, ...]
     compile_ms: float
     noisy_fidelity: float
+
+
+def summarize_workloads(workloads: list[QuantumCircuit]) -> list[WorkloadBaseline]:
+    """Record pre-transpilation gate counts and depths for every benchmark circuit."""
+    rows: list[WorkloadBaseline] = []
+    for qc in workloads:
+        total = sum(1 for inst in qc.data if inst.operation.name not in {"barrier", "measure"})
+        two_q = sum(1 for inst in qc.data if len(inst.qubits) == 2)
+        rows.append(
+            WorkloadBaseline(
+                workload=qc.name,
+                num_qubits=qc.num_qubits,
+                total_gates=total,
+                two_q_gates=two_q,
+                depth=int(qc.depth()),
+            )
+        )
+    return rows
+
+
+class _StageSnapshot(AnalysisPass):
+    """Non-mutating Qiskit AnalysisPass hooked into StagedPassManager post_<stage> phases."""
+
+    def __init__(self, workload: str, level: int, stage: str, records: list[StageRow]) -> None:
+        super().__init__()
+        self._workload = workload
+        self._level = level
+        self._stage = stage
+        self._records = records
+
+    def run(self, dag) -> None:
+        ops = dag.count_ops()
+        two_q = sum(1 for node in dag.op_nodes() if len(node.qargs) == 2)
+        total = sum(int(v) for k, v in ops.items() if k not in {"barrier", "measure"})
+        self._records.append(
+            StageRow(
+                workload=self._workload,
+                optimization_level=self._level,
+                stage=self._stage,
+                total_gates=total,
+                two_q_gates=two_q,
+                cz_count=int(ops.get("cz", 0)),
+                swap_count=int(ops.get("swap", 0)),
+                depth=int(dag.depth()),
+            )
+        )
+
+
+def inspect_staged_pipeline(
+    qc: QuantumCircuit,
+    target: Target,
+    levels: tuple[int, ...] = (0, 3),
+) -> list[StageRow]:
+    """Capture stage-by-stage circuit metrics across StagedPassManager phases."""
+    records: list[StageRow] = []
+    tracked = ("init", "layout", "routing", "translation", "optimization")
+    for lvl in levels:
+        pm = generate_preset_pass_manager(optimization_level=lvl, target=target, seed_transpiler=42)
+        for stage in tracked:
+            if stage in pm.stages:
+                setattr(pm, f"post_{stage}", PassManager([_StageSnapshot(qc.name, lvl, stage, records)]))
+        pm.run(qc)
+    return records
 
 
 def ideal_probs(qc: QuantumCircuit, shots: int | None = None) -> dict[str, float]:
@@ -49,6 +137,10 @@ def _extract_final_layout(tqc: QuantumCircuit, num_virtual: int) -> dict[int, in
         final_list = tqc.layout.final_index_layout(filter_ancillas=True)
         return {v: p for v, p in enumerate(final_list)}
     return {v: v for v in range(num_virtual)}
+
+
+def _layout_tuple(layout: dict[int, int], num_virtual: int) -> tuple[int, ...]:
+    return tuple(int(layout[v]) for v in range(num_virtual))
 
 
 def noisy_probs_mapped(
@@ -147,9 +239,11 @@ def run_suite(
                     workload=qc.name,
                     topology=topo,
                     strategy=label,
+                    total_gates=res.total_gates,
                     cz_count=res.cz_count,
                     depth=res.depth,
                     swaps=res.swap_count,
+                    final_layout=_layout_tuple(res.final_layout, qc.num_qubits),
                     compile_ms=round(dt, 2),
                     noisy_fidelity=round(float(hellinger_fidelity(ideal, noisy)), 4),
                 )
@@ -165,14 +259,17 @@ def run_suite(
             final_map = _extract_final_layout(tqc, qc.num_qubits)
             noisy = noisy_probs_mapped(tqc, final_map, patch, shots=shots)
             ops = tqc.count_ops()
+            total_gates = sum(int(v) for k, v in ops.items() if k not in {"barrier", "measure"})
             rows.append(
                 BenchmarkRow(
                     workload=qc.name,
                     topology=topo,
                     strategy=f"Qiskit Preset L{lvl}",
+                    total_gates=total_gates,
                     cz_count=int(ops.get("cz", 0)),
                     depth=int(tqc.depth()),
                     swaps=-1,
+                    final_layout=_layout_tuple(final_map, qc.num_qubits),
                     compile_ms=round(dt, 2),
                     noisy_fidelity=round(float(hellinger_fidelity(ideal, noisy)), 4),
                 )
@@ -181,13 +278,14 @@ def run_suite(
 
 
 def run_topology_comparison(heron_patch: CalibratedPatch, shots: int = 4096) -> list[BenchmarkRow]:
-    """Compare 6-qubit QFT across Linear (6q), 2x3 Grid, and Heron R2 Heavy-Hex."""
+    """Compare 6-qubit QFT across Linear (6q), 2x3 Grid, Uniform Heavy-Hex (1.5% control), and real Heron R2."""
     qft = build_qft_no_swaps(6)
     ideal = ideal_probs(qft)
     patches = [
-        ("Linear (6q)", build_synthetic_topology("linear_6q")),
-        ("2x3 Grid (6q)", build_synthetic_topology("grid_2x3")),
-        (f"Heron R2 Heavy-Hex ({heron_patch.backend_name})", heron_patch),
+        ("Linear (6q, 1.5% CZ)", build_synthetic_topology("linear_6q")),
+        ("2x3 Grid (6q, 1.5% CZ)", build_synthetic_topology("grid_2x3")),
+        ("Heavy-Hex (12q, 1.5% control)", build_uniform_control_patch(heron_patch)),
+        (f"Heron R2 ({heron_patch.backend_name} real)", heron_patch),
     ]
     rows: list[BenchmarkRow] = []
     for label, p in patches:
@@ -198,14 +296,17 @@ def run_topology_comparison(heron_patch: CalibratedPatch, shots: int = 4096) -> 
         final_map = _extract_final_layout(tqc, qft.num_qubits)
         noisy = noisy_probs_mapped(tqc, final_map, p, shots=shots)
         ops = tqc.count_ops()
+        total_gates = sum(int(v) for k, v in ops.items() if k not in {"barrier", "measure"})
         rows.append(
             BenchmarkRow(
                 workload=qft.name,
                 topology=label,
                 strategy="Qiskit Preset L3",
+                total_gates=total_gates,
                 cz_count=int(ops.get("cz", 0)),
                 depth=int(tqc.depth()),
                 swaps=-1,
+                final_layout=_layout_tuple(final_map, qft.num_qubits),
                 compile_ms=round(dt, 2),
                 noisy_fidelity=round(float(hellinger_fidelity(ideal, noisy)), 4),
             )
@@ -296,14 +397,37 @@ def run_ibm_hardware(
     return record
 
 
-def format_markdown_table(rows: list[BenchmarkRow]) -> str:
-    header = "| Workload | Topology | Strategy | CZ Gates | Depth | SWAPs | Compile (ms) | Noisy Fidelity |"
-    sep = "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |"
+def format_baselines_markdown(rows: list[WorkloadBaseline]) -> str:
+    header = "| Workload | Qubits | Initial Gates | Initial 2Q Gates | Initial Depth |"
+    sep = "| :--- | ---: | ---: | ---: | ---: |"
     lines = [header, sep]
     for r in rows:
-        sw = str(r.swaps) if r.swaps >= 0 else "—"
+        lines.append(f"| {r.workload} | {r.num_qubits} | {r.total_gates} | {r.two_q_gates} | {r.depth} |")
+    return "\n".join(lines)
+
+
+def format_stages_markdown(rows: list[StageRow]) -> str:
+    header = "| Workload | Opt Level | Stage | Total Gates | 2Q Gates | CZ | SWAP | Depth |"
+    sep = "| :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: |"
+    lines = [header, sep]
+    for r in rows:
         lines.append(
-            f"| {r.workload} | {r.topology} | {r.strategy} | {r.cz_count} | {r.depth} | {sw} | {r.compile_ms:.2f} | {r.noisy_fidelity:.4f} |"
+            f"| {r.workload} | L{r.optimization_level} | {r.stage} | {r.total_gates} | "
+            f"{r.two_q_gates} | {r.cz_count} | {r.swap_count} | {r.depth} |"
+        )
+    return "\n".join(lines)
+
+
+def format_markdown_table(rows: list[BenchmarkRow]) -> str:
+    header = "| Workload | Topology | Strategy | Total Gates | CZ Gates | Depth | SWAPs | Final Layout | Compile (ms) | Noisy Fidelity |"
+    sep = "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | :--- | ---: | ---: |"
+    lines = [header, sep]
+    for r in rows:
+        sw = str(r.swaps) if r.swaps >= 0 else "-"
+        lay = str(list(r.final_layout))
+        lines.append(
+            f"| {r.workload} | {r.topology} | {r.strategy} | {r.total_gates} | {r.cz_count} | "
+            f"{r.depth} | {sw} | {lay} | {r.compile_ms:.2f} | {r.noisy_fidelity:.4f} |"
         )
     return "\n".join(lines)
 
@@ -322,7 +446,7 @@ def main() -> None:
         help="Workload to execute on IBM Quantum hardware (default: star_ghz).",
     )
     parser.add_argument("--backend", type=str, default=None, help="Target IBM backend name or 'auto' for least-busy Heron.")
-    parser.add_argument("--plots", action="store_true", help="Generate 300-DPI PPT figures into results/.")
+    parser.add_argument("--plots", action="store_true", help="Generate 300-DPI figures into results/.")
     parser.add_argument("--out", type=Path, default=Path("results"))
     args = parser.parse_args()
 
@@ -334,9 +458,16 @@ def main() -> None:
         f"original IDs={patch.original_qubits}, CZ error range={min(errs):.4%}..{max(errs):.4%})"
     )
 
-    main_rows = run_suite(default_workloads(6), patch, shots=args.shots)
+    workloads = default_workloads(6)
+    baselines = summarize_workloads(workloads)
+    stage_rows = inspect_staged_pipeline(workloads[0], patch.target, levels=(0, 3))
+    main_rows = run_suite(workloads, patch, shots=args.shots)
     topo_rows = run_topology_comparison(patch, shots=args.shots)
 
+    print("\n### Pre-Transpilation Workload Baselines\n")
+    print(format_baselines_markdown(baselines))
+    print("\n### StagedPassManager Stage-by-Stage Inspection (star_ghz_6q)\n")
+    print(format_stages_markdown(stage_rows))
     print("\n### Heron R2 Benchmark\n")
     print(format_markdown_table(main_rows))
     print("\n### Multi-Topology QFT Comparison (L3)\n")
@@ -348,6 +479,8 @@ def main() -> None:
         "original_qubits": list(patch.original_qubits),
         "cz_error_min": min(errs),
         "cz_error_max": max(errs),
+        "workload_baselines": [asdict(r) for r in baselines],
+        "staged_pass_manager": [asdict(r) for r in stage_rows],
         "heron_benchmark": [asdict(r) for r in main_rows],
         "topology_comparison": [asdict(r) for r in topo_rows],
     }
@@ -378,8 +511,8 @@ def main() -> None:
     if args.plots:
         from src.plots import generate_all_figures
 
-        generate_all_figures(patch, main_rows, topo_rows, out_dir=args.out)
-        print(f"\nSaved figures and JSON summary to {args.out.resolve()}")
+        generate_all_figures(patch, main_rows, topo_rows, out_dir=args.out, shots=args.shots)
+        print(f"\nSaved 6 figures and JSON summary to {args.out.resolve()}")
 
 
 if __name__ == "__main__":

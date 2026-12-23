@@ -12,8 +12,10 @@ import matplotlib.pyplot as plt
 from matplotlib.cm import ScalarMappable
 from matplotlib.colors import Normalize
 
-from src.benchmark import BenchmarkRow
+from src.benchmark import BenchmarkRow, ideal_probs, noisy_probs_mapped
 from src.calibration import CalibratedPatch
+from src.router import route_circuit
+from src.workloads import build_star_ghz
 
 
 def plot_heron_patch_heatmap(patch: CalibratedPatch, out_path: Path) -> None:
@@ -136,16 +138,76 @@ def plot_topology_comparison(topo_rows: list[BenchmarkRow], out_path: Path) -> N
     depths = [r.depth for r in topo_rows]
     x = np.arange(len(labels))
 
-    fig, ax = plt.subplots(figsize=(8, 4.4))
+    fig, ax = plt.subplots(figsize=(9.2, 4.6))
     ax.bar(x - 0.18, czs, 0.35, label="Native CZ Gates", color="#6366f1")
     ax.bar(x + 0.18, depths, 0.35, label="Circuit Depth", color="#ec4899")
     for xi, c, d in zip(x, czs, depths):
         ax.text(xi - 0.18, c + 1, str(c), ha="center", va="bottom", fontsize=8.5)
         ax.text(xi + 0.18, d + 1, str(d), ha="center", va="bottom", fontsize=8.5)
     ax.set_xticks(x)
-    ax.set_xticklabels(labels)
+    ax.set_xticklabels(labels, rotation=10, ha="right")
     ax.set_ylabel("Count (Qiskit L3 on 6-qubit QFT)")
-    ax.set_title("Hardware Connectivity Impact: Linear vs. 2x3 Grid vs. Heron R2 Heavy-Hex")
+    ax.set_title("Hardware Connectivity Impact: Linear vs. 2x3 Grid vs. Heavy-Hex")
+    ax.legend(frameon=False)
+    ax.grid(axis="y", linestyle="--", alpha=0.4)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=300)
+    plt.close(fig)
+
+
+def plot_circuit_diagrams(patch: CalibratedPatch, out_path: Path) -> None:
+    """Render unrouted logical Star-GHZ circuit beside its Noise-Dijkstra routed SWAP circuit."""
+    qc = build_star_ghz(6)
+    res = route_circuit(qc, patch.graph, patch.target, mode="noise_aware", initial_layout=None)
+
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10.5, 7.6), gridspec_kw={"height_ratios": [1, 1.8]})
+    qc.draw("mpl", ax=ax1, fold=-1)
+    ax1.set_title("Unrouted Logical Workload: star_ghz_6q (6 qubits, 5 CX gates)")
+
+    res.routed_circuit.draw("mpl", ax=ax2, fold=-1)
+    ax2.set_title(
+        f"Noise-Dijkstra Routed on {patch.backend_name} 12q Patch "
+        f"(SWAPs={res.swap_count}, ISA CZ={res.cz_count}, Depth={res.depth})"
+    )
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=300)
+    plt.close(fig)
+
+
+def plot_measurement_histograms(patch: CalibratedPatch, out_path: Path, shots: int = 4096) -> None:
+    """Compare Ideal Statevector vs. Hop-BFS vs. Noise-Dijkstra measurement probabilities on star_ghz_6q."""
+    qc = build_star_ghz(6)
+    ideal = ideal_probs(qc)
+    trivial = {i: i for i in range(qc.num_qubits)}
+    hop_res = route_circuit(qc, patch.graph, patch.target, mode="hop", initial_layout=trivial)
+    na_res = route_circuit(qc, patch.graph, patch.target, mode="noise_aware", initial_layout=None)
+
+    hop_p = noisy_probs_mapped(hop_res.isa_circuit, hop_res.final_layout, patch, shots=shots)
+    na_p = noisy_probs_mapped(na_res.isa_circuit, na_res.final_layout, patch, shots=shots)
+
+    def _bucket(probs: dict[str, float]) -> list[float]:
+        p0 = probs.get("000000", 0.0)
+        p1 = probs.get("111111", 0.0)
+        return [p0, p1, max(0.0, 1.0 - p0 - p1)]
+
+    cats = ["|000000>", "|111111>", "Leakage (62 other states)"]
+    x = np.arange(len(cats))
+    w = 0.25
+    fig, ax = plt.subplots(figsize=(8.6, 4.6))
+    for i, (lbl, vals, col) in enumerate([
+        ("Ideal Statevector", _bucket(ideal), "#0f172a"),
+        ("Hop-BFS (trivial layout)", _bucket(hop_p), "#94a3b8"),
+        ("Noise-Dijkstra + Hub Layout", _bucket(na_p), "#10b981"),
+    ]):
+        bars = ax.bar(x + (i - 1) * w, vals, w, label=lbl, color=col)
+        for bar, val in zip(bars, vals):
+            ax.text(bar.get_x() + bar.get_width() / 2, val + 0.01, f"{val:.3f}", ha="center", va="bottom", fontsize=8)
+
+    ax.set_ylim(0, 0.62)
+    ax.set_xticks(x)
+    ax.set_xticklabels(cats)
+    ax.set_ylabel("Measured Probability")
+    ax.set_title(f"star_ghz_6q Measurement Histogram ({patch.backend_name}, {shots} shots)")
     ax.legend(frameon=False)
     ax.grid(axis="y", linestyle="--", alpha=0.4)
     fig.tight_layout()
@@ -158,9 +220,12 @@ def generate_all_figures(
     main_rows: list[BenchmarkRow],
     topo_rows: list[BenchmarkRow],
     out_dir: Path,
+    shots: int = 4096,
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     plot_heron_patch_heatmap(patch, out_dir / "fig1_heron_patch_heatmap.png")
     plot_routing_ablation(main_rows, out_dir / "fig2_routing_ablation.png")
     plot_compiler_levels(main_rows, out_dir / "fig3_compiler_levels.png", workload="qft_6q")
     plot_topology_comparison(topo_rows, out_dir / "fig4_topology_comparison.png")
+    plot_circuit_diagrams(patch, out_dir / "fig5_circuit_diagrams.png")
+    plot_measurement_histograms(patch, out_dir / "fig6_measurement_histograms.png", shots=shots)

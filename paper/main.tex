@@ -32,7 +32,7 @@ tejaswinamara@klh.edu.in}}
 \maketitle
 
 \begin{abstract}
-Superconducting quantum processors have sparse qubit connectivity and uneven two-qubit coupler error rates. On 156-qubit IBM Heron revision 2 (R2) heavy-hexagonal lattices (\code{cz}, \code{id}, \code{rz}, \code{sx}, \code{x} native Instruction Set Architecture), hop-minimizing SWAP routing often pushes logical two-qubit gates across noisy couplers. Those single bad couplers dominate total error. This paper presents the formulation, analytical crossover bounds, and reference implementation of a calibration-weighted Dijkstra SWAP router running on real IBM Heron R2 calibration data (\code{FakeMarrakesh} offline snapshots and live IBM Quantum Platform QPUs). Each operational \code{CZ} coupler with error rate $\epsilon_e$ receives an additive log-infidelity weight $w(e) = -\ln(1 - \epsilon_e)$. Single-gate routing solves a vertex-disjoint adjacent meeting-edge problem that prices each \code{SWAP} at $3\,w(e)$ and each routed logical gate at its basis-translated \code{CZ} multiplicity $c_g \in \{1, 2\}$. We also resolve two practical compilation hazards on Heron hardware. First, extracting 12-qubit heavy-hex patches via \code{nx.minimum_cycle_basis} recovers all 12 elementary 12-cycles on an 87-qubit heavy-hex test lattice, whereas spanning-tree \code{nx.cycle_basis} misses 7 of 12 faces (58.3\%). Second, a strict 156-qubit preflight lifter (\code{lift_to_backend_isa}) mirrors \code{qiskit-ibm-runtime} ISA validation so Hop-BFS and Noise-Dijkstra run side by side inside one batched \code{SamplerV2} hardware job. We derive the exact detour crossover threshold $\epsilon_{\mathrm{short}}^{\ast} = 1 - (1 - \epsilon_{\mathrm{detour}})^{(3k_2 + c_{\mathrm{tot}})/(3k_1 + c_{\mathrm{tot}})}$. On a 5-qubit degraded-bridge topology ($\epsilon_{\mathrm{short}} = 18\%$, $\epsilon_{\mathrm{detour}} = 0.2\%$), adding one extra clean \code{SWAP} (+50\% native \code{CZ} gates) raises analytical two-qubit survival probability from 30.40\% to 98.21\% (a 3.23$\times$ gain, +67.81 percentage points).
+Superconducting quantum processors have sparse qubit connectivity and uneven two-qubit coupler error rates. On 156-qubit IBM Heron revision 2 (R2) heavy-hexagonal lattices (\code{cz}, \code{id}, \code{rz}, \code{sx}, \code{x} native Instruction Set Architecture), hop-minimizing SWAP routing often pushes logical two-qubit gates across noisy couplers. Those single bad couplers dominate total error. This paper presents the formulation, analytical crossover bounds, and reference implementation of a calibration-weighted Dijkstra SWAP router running on real IBM Heron R2 calibration data (\code{FakeMarrakesh} offline snapshots and live IBM Quantum Platform QPUs). Each operational \code{CZ} coupler with error rate $\epsilon_e$ receives an additive log-infidelity weight $w(e) = -\ln(1 - \epsilon_e)$. Single-gate routing solves a vertex-disjoint adjacent meeting-edge problem that prices each \code{SWAP} at $3\,w(e)$ and each routed logical gate at its basis-translated \code{CZ} multiplicity $c_g \in \{1, 2, 3\}$. We also resolve two practical compilation hazards on Heron hardware. First, extracting 12-qubit heavy-hex patches via \code{nx.minimum_cycle_basis} recovers all 12 elementary 12-cycles on an 87-qubit heavy-hex test lattice, whereas spanning-tree \code{nx.cycle_basis} misses 7 of 12 faces (58.3\%). Second, a strict 156-qubit preflight lifter (\code{lift_to_backend_isa}) mirrors \code{qiskit-ibm-runtime} ISA validation so Hop-BFS and Noise-Dijkstra run side by side inside one batched \code{SamplerV2} hardware job. We derive the exact detour crossover threshold $\epsilon_{\mathrm{short}}^{\ast} = 1 - (1 - \epsilon_{\mathrm{detour}})^{(3k_2 + c_{\mathrm{tot}})/(3k_1 + c_{\mathrm{tot}})}$. On a 5-qubit degraded-bridge topology ($\epsilon_{\mathrm{short}} = 18\%$, $\epsilon_{\mathrm{detour}} = 0.2\%$), adding one extra clean \code{SWAP} (+50\% native \code{CZ} gates) raises analytical two-qubit survival probability from 30.40\% to 98.21\% (a 3.23$\times$ gain, +67.81 percentage points) and lifts exact 5-qubit density-matrix Hellinger fidelity from 0.5380 to 0.9833 (+0.4452).
 \end{abstract}
 
 \begin{IEEEkeywords}
@@ -44,9 +44,9 @@ Running a logical quantum circuit on a planar superconducting chip requires two 
 
 Unweighted hop counts break down on real superconducting processors. Daily calibration telemetry shows that two-qubit gate errors vary by an order of magnitude across a single device due to fabrication spread, two-level system defects, and calibration drift \cite{murali2019noise,tannu2019not,nation2023suppressing,mckay2023benchmarking}. On IBM Heron R2 processors, every inserted \code{SWAP} decomposes into three native \code{CZ} gates. Crossing one degraded coupler during routing can cost more fidelity than taking a longer detour across clean couplers.
 
-Our open-source repository (\url{https://github.com/tejaswin-amara/heron-noise-aware-router}) provides a self-contained routing and benchmarking stack targeting IBM Heron R2 calibration data (\code{FakeMarrakesh} and live \code{ibm_quantum_platform} backends). First, \code{src/router.py} implements a calibration-weighted vertex-disjoint Dijkstra router with log-infidelity weights $w(e) = -\ln(1 - \epsilon_e)$, 3-\code{CZ} swap pricing, gate-specific multiplicity $c_g \in \{1, 2\}$, and a degree-safe hub initial layout. Second, \code{src/calibration.py} extracts connected 12-qubit heavy-hex patches using \code{nx.minimum_cycle_basis} \cite{kavitha2009cycle}, prunes non-operational couplers ($\epsilon_e \ge 0.5$), and builds matched Qiskit \code{Target} and \code{qiskit_aer} \code{NoiseModel} instances. Third, \code{src/benchmark.py} and \code{tests/test_router.py} combine exact \code{Statevector} baselines, reduced-density-matrix equivalence checks ($F > 1 - 10^{-10}$), noisy \code{AerSimulator} Hellinger fidelity ablations against Qiskit 2.x Preset Pass Managers (Levels 0 to 3), and multi-topology controls. Fourth, \code{lift_to_backend_isa} lifts patch circuits back onto full 156-qubit Heron coordinates and verifies target support before submitting Hop-BFS and Noise-Dijkstra together in one batched \code{SamplerV2} hardware job.
+Our open-source repository (\url{https://github.com/tejaswin-amara/heron-noise-aware-router}) provides a self-contained routing and benchmarking stack targeting IBM Heron R2 calibration data (\code{FakeMarrakesh} and live \code{ibm_quantum_platform} backends). First, \code{src/router.py} implements a calibration-weighted vertex-disjoint Dijkstra router with log-infidelity weights $w(e) = -\ln(1 - \epsilon_e)$, 3-\code{CZ} swap pricing, gate-specific multiplicity $c_g \in \{1, 2, 3\}$, deterministic hub placement, and global-phase preservation. Second, \code{src/calibration.py} extracts connected 12-qubit heavy-hex patches using \code{nx.minimum_cycle_basis} \cite{kavitha2009cycle}, prunes non-operational couplers ($\epsilon_e \ge 0.5$), and builds matched Qiskit \code{Target}, \code{qiskit_aer} \code{NoiseModel}, and uniform-error Heavy-Hex control instances. Third, \code{src/benchmark.py} and \code{tests/test_router.py} combine pre-transpilation workload baselines, Qiskit 2.x \code{StagedPassManager} stage-by-stage inspection, exact \code{Statevector} baselines, reduced-density-matrix equivalence checks ($F > 1 - 10^{-10}$), noisy \code{AerSimulator} Hellinger fidelity ablations against Qiskit Preset Pass Managers (Levels 0 to 3) with \code{total_gates} and \code{final_layout} logging, and noise-controlled multi-topology comparisons. Fourth, \code{lift_to_backend_isa} lifts patch circuits back onto full 156-qubit Heron coordinates and verifies target support before submitting Hop-BFS and Noise-Dijkstra together in one batched \code{SamplerV2} hardware job.
 
-Section~\ref{sec:background} reviews IBM Heron R2 hardware constraints and related compilers. Section~\ref{sec:formulation} derives the log-infidelity routing objective, the analytical detour crossover condition, and runtime complexity. Section~\ref{sec:architecture} details patch extraction, hub placement, and 156-qubit ISA lifting. Section~\ref{sec:experiment} documents workloads, metrics, and automated test invariants. Section~\ref{sec:results} reports exact analytical and graph-theoretic verification results alongside the artifact schema. Sections~\ref{sec:threats} and~\ref{sec:repro} cover threats to validity and reproduction steps, and Section~\ref{sec:conclusion} concludes.
+Section~\ref{sec:background} reviews IBM Heron R2 hardware constraints and related compilers. Section~\ref{sec:formulation} derives the log-infidelity routing objective, the analytical detour crossover condition, and runtime complexity. Section~\ref{sec:architecture} details patch extraction, hub placement, stage inspection, and 156-qubit ISA lifting. Section~\ref{sec:experiment} documents workloads, metrics, and automated test invariants. Section~\ref{sec:results} reports exact analytical, density-matrix, and graph-theoretic verification results alongside the artifact schema. Sections~\ref{sec:threats} and~\ref{sec:repro} cover threats to validity and reproduction steps, and Section~\ref{sec:conclusion} concludes.
 
 \section{Background and Related Work}\label{sec:background}
 
@@ -102,7 +102,7 @@ w(e) = -\ln(1 - \epsilon_e) > 0, \qquad -\ln S = \sum_{k=1}^{K} w(e_k).
 Near zero error ($\epsilon_e \ll 1$), $w(e) = \epsilon_e + \frac{1}{2}\epsilon_e^2 + O(\epsilon_e^3)$. The logarithmic form stays linear for clean couplers while penalizing severely degraded links ($\epsilon_e \in [0.05, 0.49]$) far more steeply than raw additive error rates.
 
 \subsection{Vertex-Disjoint Adjacent Meeting-Edge Optimization}
-Consider a two-qubit logical gate $g$ acting on virtual qubits $(v_0, v_1)$ currently mapped to physical qubits $(u, v) = (\pi(v_0), \pi(v_1))$ under active bijection $\pi: V_{\mathrm{virt}} \to V$. Let $c_g \in \{1, 2\}$ denote the native \code{CZ} count of $g$ in $\mathcal{B}_{\mathrm{Heron}}$. Single-\code{CZ} gates (\code{cx}, \code{cz}, \code{cy}) take $c_g = 1$, while controlled-phase and two-qubit Pauli rotations (\code{cp}, \code{crx}, \code{cry}, \code{crz}, \code{rxx}, \code{ryy}, \code{rzz}) take $c_g = 2$.
+Consider a two-qubit logical gate $g$ acting on virtual qubits $(v_0, v_1)$ currently mapped to physical qubits $(u, v) = (\pi(v_0), \pi(v_1))$ under active bijection $\pi: V_{\mathrm{virt}} \to V$. Let $c_g \in \{1, 2, 3\}$ denote the native \code{CZ} count of $g$ in $\mathcal{B}_{\mathrm{Heron}}$. Single-\code{CZ} gates (\code{cx}, \code{cz}, \code{cy}) take $c_g = 1$, controlled-phase and two-qubit Pauli rotations (\code{cp}, \code{crx}, \code{cry}, \code{crz}, \code{rxx}, \code{ryy}, \code{rzz}) take $c_g = 2$, and explicit \code{swap} gates take $c_g = 3$.
 
 If $(u, v) \in E$, the gate executes in place at cost $c_g\,w(u, v)$ with zero swaps. Otherwise, the router moves $u$ along a path $P_u = (u = x_0, \dots, x_r = p)$ and $v$ along a path $P_v = (v = y_0, \dots, y_s = q)$ until their endpoints span a physical edge $(p, q) \in E$. Because each \code{SWAP} costs three native \code{CZ} gates, the cumulative log-infidelity objective is:
 \begin{equation}\label{eq:cost}
@@ -145,15 +145,15 @@ Fig.~\ref{fig:pipeline} shows the end-to-end pipeline spanning \code{src/calibra
 \node[box, text width=2.7cm] (work)    at (0,-1.25) {\textbf{\code{workloads.py}}\\Star-GHZ, QFT,\\EfficientSU2};
 
 % Column 2 (x=4.1)
-\node[box, text width=2.9cm] (calib)   at (4.1, 1.25) {\textbf{\code{calibration.py}}\\Min-Cycle 12q Patch\\Target + NoiseModel};
+\node[box, text width=2.9cm] (calib)   at (4.1, 1.25) {\textbf{\code{calibration.py}}\\Min-Cycle 12q Patch\\Target + Noise + Ctrl};
 
 % Column 3 (x=8.8)
 \node[box, text width=3.1cm] (router)  at (8.8, 1.25) {\textbf{\code{router.py}}\\Hub Layout + Dijkstra\\Heron ISA Lowering};
-\node[box, text width=3.1cm] (qiskit)  at (8.8,-1.25) {\textbf{Qiskit 2.x Baselines}\\Preset Pass Manager\\Opt. Levels L0--L3};
+\node[box, text width=3.1cm] (qiskit)  at (8.8,-1.25) {\textbf{Qiskit 2.x StagedPM}\\Preset L0--L3 +\\Stage Hooks};
 
 % Column 4 (x=13.6)
 \node[box, text width=3.1cm] (lift)    at (13.6, 1.25) {\textbf{156q ISA Lifter}\\\code{lift_to_backend_isa}\\Batched \code{SamplerV2}};
-\node[box, text width=3.1cm] (bench)   at (13.6,-1.25) {\textbf{\code{benchmark.py}}\\Exact Statevector +\\Aer Hellinger + Plots};
+\node[box, text width=3.1cm] (bench)   at (13.6,-1.25) {\textbf{\code{benchmark.py}}\\Exact Statevector +\\Aer + 6x 300-DPI Plots};
 
 % Orthogonal routing with clean bridge over crossing
 \draw[arr] (backend.east) -- (calib.west);
@@ -166,7 +166,7 @@ Fig.~\ref{fig:pipeline} shows the end-to-end pipeline spanning \code{src/calibra
 \draw[arr] (qiskit.east) -- (bench.west);
 \end{tikzpicture}%
 }
-\caption{End-to-end compilation, simulation, and 156-qubit hardware execution pipeline in \code{heron-noise-aware-router}.}
+\caption{End-to-end compilation, stage inspection, simulation, and 156-qubit hardware execution pipeline in \code{heron-noise-aware-router}.}
 \label{fig:pipeline}
 \end{figure*}
 
@@ -175,14 +175,16 @@ Full 156-qubit noisy statevector simulation is intractable ($2^{156}$ amplitudes
 
 Graph cycle-basis selection matters here. Calling \code{nx.cycle_basis} returns a spanning-tree fundamental basis that frequently merges adjacent hexagons into 20-, 28-, or 36-node compound cycles and drops elementary 12-cycles from consideration. Switching to \code{nx.minimum_cycle_basis} \cite{kavitha2009cycle} guarantees every shortest 12-qubit ring is inspected (verified in Section~\ref{sec:cycle_verify}). Before cycle extraction, \code{_extract_full_graph} removes non-operational couplers reporting $\epsilon_e \ge 0.5$ so broken hardware links never skew patch selection.
 
-From the chosen 12-qubit patch, \code{_assemble_patch} builds three synchronized artifacts. It produces a remapped NetworkX graph (\code{0..M-1}) carrying edge \code{error} and \code{weight}. It builds a Qiskit \code{Target} declaring \code{rz} (0.0 s, 0.0 error), \code{id}/\code{sx}/\code{x} (32 ns, calibrated \code{sx} error), \code{cz} (68 ns, calibrated \code{cz} error), and \code{measure} (1.2 $\mu$s, calibrated readout error). It also builds a matched \code{qiskit_aer} \code{NoiseModel} combining 1-qubit depolarizing errors on \code{["sx", "x", "id"]}, 2-qubit depolarizing errors on \code{"cz"}, and asymmetric per-qubit readout matrices $[[1 - 0.5r, 0.5r], [r, 1 - r]]$.
+From the chosen 12-qubit patch, \code{_assemble_patch} builds three synchronized artifacts. It produces a remapped NetworkX graph (\code{0..M-1}) carrying edge \code{error} and \code{weight}. It builds a Qiskit \code{Target} declaring \code{rz} (0.0 s, 0.0 error), \code{id}/\code{sx}/\code{x} (32 ns, calibrated \code{sx} error), \code{cz} (68 ns, calibrated \code{cz} error), and \code{measure} (1.2 $\mu$s, calibrated readout error). It also builds a matched \code{qiskit_aer} \code{NoiseModel} combining 1-qubit depolarizing errors on \code{["sx", "x", "id"]}, 2-qubit depolarizing errors on \code{"cz"}, and asymmetric per-qubit readout matrices $[[1 - 0.5r, 0.5r], [r, 1 - r]]$. To separate graph connectivity from coupler quality during topology studies, \code{build_uniform_control_patch} clones the Heavy-Hex ring geometry under uniform 1.5\% \code{CZ}, 0.1\% \code{SX}, and 3.0\% readout errors.
 
 \subsection{Degree-Safe Hub Placement and Heron ISA Lowering}
-\code{route_circuit} first runs \code{Unroll3qOrMore(target=target)} so any gate spanning three or more qubits decomposes into 1- and 2-qubit primitives. When \code{mode="noise_aware"} runs without an explicit \code{initial_layout}, \code{select_noise_aware_layout} ranks virtual qubits by descending two-qubit interaction count. The busiest virtual qubit maps onto the physical node minimizing average incident edge weight, with ties broken by higher degree. Isolated degree-0 vertices receive score $\infty$ so disconnected qubits never trap a circuit hub. Remaining virtual qubits expand greedily along the lowest-weight boundary edge adjacent to the placed set.
+\code{route_circuit} first runs \code{Unroll3qOrMore(target=target)} so any gate spanning three or more qubits decomposes into 1- and 2-qubit primitives while preserving \code{global_phase}. When \code{mode="noise_aware"} runs without an explicit \code{initial_layout}, \code{select_noise_aware_layout} ranks virtual qubits by descending two-qubit interaction count (breaking ties by qubit index). The busiest virtual qubit maps onto the physical node minimizing average incident edge weight, with ties broken by higher degree and lower index. Isolated degree-0 vertices receive score $\infty$ so disconnected qubits never trap a circuit hub. Remaining virtual qubits expand greedily along the lowest-weight boundary edge adjacent to the placed set with deterministic tie-breaking.
 
 Once \code{SWAP} insertion finishes and \code{final_layout} records the post-routing virtual-to-physical permutation, \code{route_circuit} translates the circuit to $\mathcal{B}_{\mathrm{Heron}}$ via \code{BasisTranslator} and \code{Optimize1qGatesDecomposition}, both parameterized with \code{target=target}. Passing \code{target} explicitly keeps single-qubit synthesis aligned with hardware error properties.
 
-\subsection{Full 156-Qubit ISA Lifting and Batched SamplerV2 Runner}
+\subsection{Stage Inspection, 156-Qubit ISA Lifting, and Batched SamplerV2}
+To trace Qiskit 2.x's internal compiler stages (\code{init}, \code{layout}, \code{routing}, \code{translation}, \code{optimization}), \code{inspect_staged_pipeline} attaches a non-mutating \code{_StageSnapshot(AnalysisPass)} to each \code{post_<stage>} hook of \code{StagedPassManager}. This preserves the full \code{property_set} across stages while recording total gates, two-qubit gates, \code{CZ} count, \code{SWAP} count, and depth after each phase.
+
 Patch-level circuits use remapped indices \code{0..11}, which cannot run directly on a 156-qubit Heron processor. \code{lift_to_backend_isa} lifts a routed patch circuit back onto full hardware coordinates in four steps. First, each patch index $p$ maps to its original physical qubit \code{patch.original_qubits[p]}. Second, any \code{cz} on \code{(q0, q1)} not listed in \code{backend.target} is flipped to \code{(q1, q0)} if the reverse direction is supported, preserving exact unitary action because \code{CZ} is symmetric. Third, final measurements map each logical qubit $v$ from its final physical coordinate directly into classical bit $v$, so hardware bitstrings match exact logical statevector bit order without classical post-permutation. Fourth, \code{assert_isa_compliant} checks qubit count bounds and \code{target.instruction_supported(name, qargs)} for every instruction before submission.
 
 \code{run_ibm_hardware} connects through \code{connect_ibm_service()} on the \code{ibm_quantum_platform} channel and selects the least busy operational \code{cz}-native processor via \code{filters=lambda b: "cz" in b.target}. Both Hop-BFS and Noise-Dijkstra submit inside a single two-PUB batch \code{[hw_hop, hw_na]} to \code{SamplerV2(mode=backend)}. Running both circuits inside one job prevents queue wait gaps and temporal drift from biasing the head-to-head comparison. Passing \code{--dry-run-hw} executes the entire 156-qubit lift and validation locally on \code{FakeMarrakesh} at zero QPU cost.
@@ -190,7 +192,7 @@ Patch-level circuits use remapped indices \code{0..11}, which cannot run directl
 \section{Experimental Design and Verification}\label{sec:experiment}
 
 \subsection{Benchmark Workloads and Hardware Topologies}
-\code{src/workloads.py} and \code{src/calibration.py} define three 6-qubit circuit families and three hardware topologies (Table~\ref{tab:workloads}). Each workload targets a distinct routing pressure: hub fanout (\code{star_ghz_6q}), dense controlled-phase routing with $c_g = 2$ (\code{qft_6q}), and dense variational entanglement (\code{efficient_su2_6q}). For live hardware runs (\code{--hw-workload efficient_su2}), \code{_select_hw_workload} uses \code{reps=1} to keep circuit depth practical on public queues.
+\code{src/workloads.py} and \code{src/calibration.py} define three 6-qubit circuit families and four topology configurations (Table~\ref{tab:workloads}). Each workload targets a distinct routing pressure: hub fanout (\code{star_ghz_6q}), dense controlled-phase routing with $c_g = 2$ (\code{qft_6q}), and dense variational entanglement (\code{efficient_su2_6q}). \code{summarize_workloads} logs pre-transpilation total gates, two-qubit gates, and depth. For live hardware runs (\code{--hw-workload efficient_su2}), \code{_select_hw_workload} uses \code{reps=1} to keep circuit depth practical on public queues.
 
 \begin{table}[t]
 \centering
@@ -203,12 +205,13 @@ Patch-level circuits use remapped indices \code{0..11}, which cannot run directl
 \toprule
 \textbf{Type} & \textbf{Identifier} & \textbf{Construction and Routing Stress} \\
 \midrule
-Circuit & \code{star_ghz_6q} & \code{H(0)} + five \code{CX(0,t)}; exceeds heavy-hex max degree 3, stresses hub placement. \\
-Circuit & \code{qft_6q} & All-to-all QFT (\code{do_swaps=False}) on $|010101\rangle$; dense routing, $c_g=2$ per \code{cp}. \\
+Circuit & \code{star_ghz_6q} & \code{H(0)} + five \code{CX(0,t)} (5 2Q gates); exceeds heavy-hex max degree 3. \\
+Circuit & \code{qft_6q} & All-to-all QFT (\code{do_swaps=False}) on $|010101\rangle$; 15 \code{cp} gates, $c_g=2$ each. \\
 Circuit & \code{efficient_su2_6q} & Full-entanglement \code{efficient_su2} (\code{reps=2}, \code{seed=42}; \code{reps=1} on live QPU). \\
 Topo. & \code{linear_6q} & 6q line ($|E|=5$, $D=5$, $\epsilon_{\mathrm{CZ}}=1.5\%$, $\epsilon_{\mathrm{SX}}=0.1\%$, $r=3.0\%$). \\
 Topo. & \code{grid_2x3} & 6q $2\times 3$ grid ($|E|=7$, $D=3$, $\epsilon_{\mathrm{CZ}}=1.5\%$, $\epsilon_{\mathrm{SX}}=0.1\%$, $r=3.0\%$). \\
-Topo. & Heron R2 Patch & 12q real-calibration heavy-hex ring from \code{FakeMarrakesh} or live Heron QPU. \\
+Topo. & Heavy-Hex Ctrl & 12q Heron ring geometry under uniform 1.5\% \code{CZ} / 3.0\% readout noise. \\
+Topo. & Heron R2 Real & 12q real-calibration heavy-hex ring from \code{FakeMarrakesh} or live QPU. \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -221,41 +224,44 @@ F_H(P, Q) = \left(\sum_{x \in \{0,1\}^n} \sqrt{P(x)\,Q(x)}\right)^2 \in [0, 1].
 
 Functional correctness is enforced noiselessly in \code{_assert_statevector_equivalent} (\code{tests/test_router.py}). Each routed ISA circuit is simulated as a full $M$-qubit statevector, and unused patch qubits are traced out via \code{partial_trace}. The remaining qubits are then permuted back to logical order via \code{final_layout}, where state fidelity against the original circuit must exceed $1 - 10^{-10}$.
 
-Six automated \code{pytest} checks enforce invariants across the codebase (Table~\ref{tab:tests}), covering cycle extraction, degree-safe hub placement, exact statevector equivalence, 156-qubit ISA lifting, degraded-bridge noise avoidance, and preset pass manager monotonicity.
+Nine automated \code{pytest} checks enforce invariants across the codebase (Table~\ref{tab:tests}), covering cycle extraction, deterministic degree-safe hub placement, global phase, exact statevector equivalence, 156-qubit ISA lifting, degraded-bridge noise avoidance, workload baselines, uniform Heavy-Hex controls, stage inspection, and preset pass manager monotonicity.
 
 \begin{table*}[t]
 \centering
 \footnotesize
 \setlength{\tabcolsep}{5pt}
-\caption{Automated Verification Invariants in \code{tests/test_router.py}.}
+\caption{Automated Verification Invariants in \code{tests/test_router.py} (9 Tests).}
 \label{tab:tests}
-\renewcommand{\arraystretch}{1.15}
+\renewcommand{\arraystretch}{1.14}
 \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{7.4cm}L@{}}
 \toprule
 \textbf{Test Function} & \textbf{Checked Invariant} \\
 \midrule
 \code{test_heron_patch_has_real_cycle_and_error_contrast} & Extracted patch has 12 nodes, $\ge 12$ edges (at least one cycle), and real \code{CZ} contrast ($\max \epsilon > \min \epsilon > 0$). \\
 \code{test_select_layout_ignores_isolated_nodes} & Degree-0 isolated physical qubits are excluded from hub selection and initial mapping. \\
+\code{test_select_layout_deterministic_and_preserves_global_phase} & Tie-breaking is deterministic on uniform graphs, \code{global_phase} is preserved, and \code{total_gates >= cz_count > 0}. \\
 \code{test_heron_patch_routing_legality_and_exact_fidelity} & Every routed 2Q gate across \code{star_ghz}, \code{qft}, and \code{efficient_su2} (\code{reps=1}) is a legal native \code{cz}, passes \code{assert_isa_compliant}, and keeps statevector fidelity $> 1 - 10^{-10}$. \\
 \code{test_lift_to_backend_isa_passes_strict_156q_heron_target} & Lifted circuit matches 156-qubit \code{FakeMarrakesh} width, passes \code{target.instruction_supported}, and passes \code{run_ibm_hardware(..., dry_run=True)}. \\
 \code{test_noise_aware_beats_hop_bfs_on_degraded_bridge_hardware} & On the 5-qubit degraded diamond bridge, Noise-Dijkstra uses more SWAPs than Hop-BFS yet beats Hop-BFS by $> +0.10$ \code{AerSimulator} Hellinger fidelity. \\
-\code{test_benchmark_suite_runs_and_l3_beats_l0} & Full \code{run_suite} completes on \code{qft_6q} and Qiskit Preset L3 achieves $\le$ \code{CZ} count and $\le$ depth relative to L0. \\
+\code{test_benchmark_suite_runs_and_l3_beats_l0} & Full \code{run_suite} logs \code{total_gates} and \code{final_layout}, and Qiskit Preset L3 achieves $\le$ \code{CZ} count and $\le$ depth relative to L0. \\
+\code{test_workload_baselines_and_uniform_heavy_hex_control} & \code{summarize_workloads} records exact 2Q counts (5 Star-GHZ, 15 QFT) and \code{build_uniform_control_patch} builds the 4-row topology benchmark. \\
+\code{test_staged_pass_manager_inspection_records_all_stages} & \code{inspect_staged_pipeline} logs all five \code{StagedPassManager} stages for L0 and L3 with 0 remaining \code{swap} ops after L3 optimization. \\
 \bottomrule
 \end{tabularx}
 \end{table*}
 
 \section{Analytical Verification and Output Schema}\label{sec:results}
 
-Tables~\ref{tab:diamond} and~\ref{tab:cycles} report exact analytical and graph-theoretic values verified in Python. We intentionally omit unexecuted \code{AerSimulator} or QPU fidelity numbers from this static manuscript; Section~\ref{sec:repro} provides the commands that populate live empirical tables and 300-DPI figures locally or on IBM Quantum hardware.
+Tables~\ref{tab:diamond} and~\ref{tab:cycles} report exact analytical, density-matrix, and graph-theoretic values verified in Python. We intentionally omit unexecuted 12-qubit \code{AerSimulator} or live QPU fidelity tables from this static manuscript; Section~\ref{sec:repro} provides the commands that populate live empirical tables and six 300-DPI figures locally or on IBM Quantum hardware.
 
-\subsection{Analytical Case Study: 5-Qubit Degraded Diamond Bridge}
-\code{test_noise_aware_beats_hop_bfs_on_degraded_bridge_hardware} evaluates a controlled 5-qubit diamond graph with two paths between qubits 0 and 2. The short path crosses $(0,1)$ and $(1,2)$ at $\epsilon_{\mathrm{bad}} = 0.180$ ($w_{\mathrm{bad}} = -\ln(0.82) = 0.198451$). The longer detour crosses $(0,3)$, $(3,4)$, and $(4,2)$ at $\epsilon_{\mathrm{good}} = 0.002$ ($w_{\mathrm{good}} = -\ln(0.998) = 0.002002$). The 3-qubit circuit \code{bell_bridge} applies \code{H(0)} followed by three alternating gates \code{CX(0,2); CX(2,0); CX(0,2)} under fixed initial layout $\{v_0 \mapsto 0, v_1 \mapsto 1, v_2 \mapsto 2\}$.
+\subsection{Analytical and Density-Matrix Case Study: 5-Qubit Degraded Bridge}
+\code{test_noise_aware_beats_hop_bfs_on_degraded_bridge_hardware} evaluates a controlled 5-qubit diamond graph with two paths between qubits 0 and 2. The short path crosses $(0,1)$ and $(1,2)$ at $\epsilon_{\mathrm{bad}} = 0.180$ ($w_{\mathrm{bad}} = -\ln(0.82) = 0.198451$). The longer detour crosses $(0,3)$, $(3,4)$, and $(4,2)$ at $\epsilon_{\mathrm{good}} = 0.002$ ($w_{\mathrm{good}} = -\ln(0.998) = 0.002002$), with $\epsilon_{\mathrm{SX}} = 0.05\%$ and readout error $r = 0.5\%$. The 3-qubit circuit \code{bell_bridge} applies \code{H(0)} followed by three alternating gates \code{CX(0,2); CX(2,0); CX(0,2)} under fixed initial layout $\{v_0 \mapsto 0, v_1 \mapsto 1, v_2 \mapsto 2\}$, preparing $(\lvert 000\rangle + \lvert 100\rangle)/\sqrt{2}$. Table~\ref{tab:diamond} pairs the closed-form two-qubit survival bound with an exact $32 \times 32$ five-qubit Kraus-operator density-matrix simulation matching Qiskit Aer's depolarizing and asymmetric readout channels.
 
 \begin{table}[t]
 \centering
 \footnotesize
 \setlength{\tabcolsep}{3.5pt}
-\caption{Exact Analytical Comparison on the 5-Qubit Degraded Diamond Bridge (\code{bell_bridge}, 3 Logical \code{CX} Gates).}
+\caption{Exact Analytical and 5-Qubit Density-Matrix Comparison on the Degraded Diamond Bridge (\code{bell_bridge}, 3 Logical \code{CX} Gates).}
 \label{tab:diamond}
 \renewcommand{\arraystretch}{1.15}
 \begin{tabularx}{\columnwidth}{@{}Lcc>{\raggedright\arraybackslash}p{2.2cm}@{}}
@@ -267,12 +273,14 @@ Inserted \code{SWAP}s ($k$) & 1 & 2 & +1 (+100\%) \\
 Native \code{CZ} ($3k+3$) & 6 & 9 & +3 (+50\%) \\
 Log-fidelity ($\hat{\mathcal{L}}$) & $-1.1907$ & $-0.0180$ & $+1.1727$ \\
 2Q survival ($e^{\hat{\mathcal{L}}}$) & 30.40\% & 98.21\% & 3.23$\times$ (+67.81 pp) \\
+5q DM $P_{000}+P_{100}$ & 53.80\% & 98.33\% & +44.53 pp \\
+5q DM Hellinger $F_H$ & 0.5380 & 0.9833 & +0.4452 \\
 1-\code{CX} surv. ($3k+1$) & 45.21\% & 98.61\% & 2.18$\times$ (+53.40 pp) \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
-Noise-Dijkstra emits 50\% more native \code{CZ} gates than Hop-BFS (Table~\ref{tab:diamond}). Yet by bypassing the two 18\% couplers, exact analytical two-qubit survival rises more than threefold, from 30.40\% to 98.21\%.
+Noise-Dijkstra emits 50\% more native \code{CZ} gates than Hop-BFS (Table~\ref{tab:diamond}). Yet by bypassing the two 18\% couplers, exact analytical two-qubit survival rises from 30.40\% to 98.21\%, and exact five-qubit density-matrix Hellinger fidelity rises from 0.5380 to 0.9833 (+0.4452).
 
 \subsection{Heavy-Hex Cycle Basis Recovery Verification}\label{sec:cycle_verify}
 To verify the patch-extraction choice in \code{src/calibration.py}, we built a $3 \times 4$ subdivided heavy-hex lattice ($|V| = 87$ qubits, $|E| = 98$ couplers, cyclomatic number $\nu = |E| - |V| + 1 = 12$ elementary 12-qubit faces) and compared NetworkX's two undirected cycle-basis algorithms (Table~\ref{tab:cycles}).
@@ -297,7 +305,7 @@ To verify the patch-extraction choice in \code{src/calibration.py}, we built a $
 Spanning-tree fundamental cycles return basis lengths \code{[12, 12, 20, 28, 12, 20, 28, 36, 12, 20, 28, 12]}, missing over half of the elementary rings. \code{nx.minimum_cycle_basis} recovers all 12 elementary 12-cycles before \code{build_heron_patch} ranks them by real \code{CZ} error contrast.
 
 \subsection{Empirical Output Artifacts}
-Executing \code{src/benchmark.py} writes \code{results/benchmark_summary.json} (backend metadata, remapped qubit IDs, \code{CZ} min/max errors, 21 Heron benchmark rows across 7 strategies and 3 workloads, plus 3-topology QFT L3 results), \code{results/ibm_hw_dry_run.json} or \code{results/ibm_hw_<job_id>.json}, and four 300-DPI Matplotlib figures (\code{fig1_heron_patch_heatmap.png} through \code{fig4_topology_comparison.png}). Because \code{results/} holds only static PNG figures and JSON files, a completed bundle can optionally be hosted on Cloudflare Workers Static Assets without a custom server script.
+Executing \code{src/benchmark.py} writes \code{results/benchmark_summary.json} (backend metadata, remapped qubit IDs, \code{CZ} min/max errors, pre-transpilation workload baselines, 10 \code{StagedPassManager} stage rows for L0 and L3, 21 Heron benchmark rows with \code{total_gates} and \code{final_layout}, plus 4-topology QFT L3 results), \code{results/ibm_hw_dry_run.json} or \code{results/ibm_hw_<job_id>.json}, and six 300-DPI Matplotlib figures (\code{fig1_heron_patch_heatmap.png} through \code{fig6_measurement_histograms.png}, covering heatmaps, ablations, compiler levels, topology comparisons, circuit diagrams, and histograms). Because \code{results/} holds only static PNG figures and JSON files, a completed bundle can optionally be hosted on Cloudflare Workers Static Assets without a custom server script.
 
 \section{Threats to Validity and Limitations}\label{sec:threats}
 Four modeling and scope assumptions bound these results.
@@ -311,7 +319,7 @@ Third, IBM backend calibration tables update periodically, so error rates can dr
 Fourth, extracting one 12-qubit heavy-hex ring isolates routing mechanics cleanly for 6-qubit workloads and exact statevector checks. It does not capture whole-chip 100-qubit-scale routing congestion across multiple adjacent rings.
 
 \section{Reproducibility and Artifact Availability}\label{sec:repro}
-All source code (\code{src/}), six automated tests (\code{tests/test_router.py}), a Google Colab notebook (\code{notebooks/heron_router_demo.ipynb}), and these LaTeX sources (\code{paper/}) are publicly archived at \url{https://github.com/tejaswin-amara/heron-noise-aware-router}. Offline verification requires Python 3.10+, Qiskit 2.x, \code{qiskit-aer>=0.17}, and \code{qiskit-ibm-runtime>=0.40} with zero QPU credits:
+All source code (\code{src/}), nine automated tests (\code{tests/test_router.py}), a Google Colab notebook (\code{notebooks/heron_router_demo.ipynb}), and these LaTeX sources (\code{paper/}) are publicly archived at \url{https://github.com/tejaswin-amara/heron-noise-aware-router}. Offline verification requires Python 3.10+, Qiskit 2.x, \code{qiskit-aer>=0.17}, and \code{qiskit-ibm-runtime>=0.40} with zero QPU credits:
 {\footnotesize
 \begin{verbatim}
 pytest -v
@@ -328,12 +336,12 @@ python -m src.benchmark --live --run-hw \
 }
 
 \section{Conclusion and Future Work}\label{sec:conclusion}
-Replacing unweighted hop distance with calibration-weighted log-infidelity edge weights addresses the primary failure mode of naive SWAP routing on heterogeneous IBM Heron R2 couplers. Paired with \code{nx.minimum_cycle_basis} patch extraction, degree-safe hub placement, and strict 156-qubit \code{SamplerV2} ISA lifting, the codebase provides an auditable link between graph-theoretic routing objectives and real superconducting hardware calibration.
+Replacing unweighted hop distance with calibration-weighted log-infidelity edge weights addresses the primary failure mode of naive SWAP routing on heterogeneous IBM Heron R2 couplers. Paired with \code{nx.minimum_cycle_basis} patch extraction, degree-safe hub placement, stage-by-stage \code{StagedPassManager} inspection, and strict 156-qubit \code{SamplerV2} ISA lifting, the codebase provides an auditable link between graph-theoretic routing objectives and real superconducting hardware calibration.
 
 Four extensions follow directly from Section~\ref{sec:threats}. First, edge log-infidelity weights can be combined with a SABRE-style lookahead decay term. Second, qubit-specific $T_1/T_2$ idle decoherence penalties can weight scheduled gate durations alongside two-qubit infidelity. Third, the native basis can extend to Heron fractional \code{rzz} gates inside hardware-validated $[0, \pi/2]$ angle bounds. Fourth, \code{SamplerV2} hardware runs can enable dynamical decoupling and readout error mitigation (TREX or M3).
 
 \section*{Acknowledgments}
-This work was completed for the 1M1B Foundation $\times$ IBM SkillsBuild Quantum Computing Virtual Internship (Extended Project 24: \textit{Quantum Circuit Transpiler \& Qubit Routing Optimizer}). It builds on open-source Qiskit 2.x, Qiskit Aer, Qiskit IBM Runtime, and NetworkX. AI coding and editing assistants assisted with architectural review, upstream API verification, test design, and prose editing. All mathematical derivations, code logic, citations, and verification checks were audited against upstream source repositories and automated tests.
+This work was completed for the 1M1B Foundation $\times$ IBM SkillsBuild Quantum Computing Virtual Internship (Intermediate Level, Extended Project 24: \textit{Quantum Circuit Transpiler \& Qubit Routing Optimizer}). It builds on open-source Qiskit 2.x, Qiskit Aer, Qiskit IBM Runtime, and NetworkX. AI coding and editing assistants assisted with architectural review, upstream API verification, test design, and prose editing. All mathematical derivations, code logic, citations, and verification checks were audited against upstream source repositories and automated tests.
 
 \bibliographystyle{IEEEtran}
 \bibliography{references}

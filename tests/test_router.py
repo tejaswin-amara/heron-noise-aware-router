@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import networkx as nx
 import numpy as np
 from qiskit import QuantumCircuit
@@ -9,14 +11,17 @@ from qiskit_ibm_runtime.fake_provider import FakeMarrakesh
 from src.benchmark import (
     assert_isa_compliant,
     ideal_probs,
+    inspect_staged_pipeline,
     lift_to_backend_isa,
     noisy_probs_mapped,
     run_ibm_hardware,
     run_suite,
+    run_topology_comparison,
+    summarize_workloads,
 )
-from src.calibration import _assemble_patch, build_heron_patch
+from src.calibration import _assemble_patch, build_heron_patch, build_uniform_control_patch
 from src.router import route_circuit, select_noise_aware_layout
-from src.workloads import build_efficient_su2, build_qft_no_swaps, build_star_ghz
+from src.workloads import build_efficient_su2, build_qft_no_swaps, build_star_ghz, default_workloads
 
 
 def _assert_statevector_equivalent(
@@ -57,6 +62,23 @@ def test_select_layout_ignores_isolated_nodes() -> None:
     qc = build_star_ghz(4)
     layout = select_noise_aware_layout(qc, g)
     assert 0 not in layout.values()
+
+
+def test_select_layout_deterministic_and_preserves_global_phase() -> None:
+    edges = [(0, 1, 0.01), (1, 2, 0.01), (2, 3, 0.01), (3, 0, 0.01)]
+    sx = {i: 0.001 for i in range(4)}
+    ro = {i: 0.01 for i in range(4)}
+    patch = _assemble_patch("uniform_ring", tuple(range(4)), edges, sx, ro)
+    qc = build_star_ghz(4)
+    qc.global_phase = math.pi / 4
+
+    layout_a = select_noise_aware_layout(qc, patch.graph)
+    layout_b = select_noise_aware_layout(qc, patch.graph)
+    assert layout_a == layout_b
+
+    res = route_circuit(qc, patch.graph, patch.target, mode="noise_aware")
+    assert math.isclose(res.routed_circuit.global_phase, math.pi / 4)
+    assert res.total_gates >= res.cz_count > 0
 
 
 def test_heron_patch_routing_legality_and_exact_fidelity() -> None:
@@ -122,3 +144,32 @@ def test_benchmark_suite_runs_and_l3_beats_l0() -> None:
     by_strat = {r.strategy: r for r in rows}
     assert by_strat["Qiskit Preset L3"].cz_count <= by_strat["Qiskit Preset L0"].cz_count
     assert by_strat["Qiskit Preset L3"].depth <= by_strat["Qiskit Preset L0"].depth
+    assert len(by_strat["Qiskit Preset L3"].final_layout) == 6
+    assert by_strat["Qiskit Preset L3"].total_gates >= by_strat["Qiskit Preset L3"].cz_count
+
+
+def test_workload_baselines_and_uniform_heavy_hex_control() -> None:
+    baselines = summarize_workloads(default_workloads(6))
+    assert len(baselines) == 3
+    by_name = {b.workload: b for b in baselines}
+    assert by_name["star_ghz_6q"].two_q_gates == 5
+    assert by_name["qft_6q"].two_q_gates == 15
+
+    patch = build_heron_patch(patch_size=12)
+    uniform_patch = build_uniform_control_patch(patch, cz_error=0.015)
+    assert all(math.isclose(d["error"], 0.015) for _, _, d in uniform_patch.graph.edges(data=True))
+    topo_rows = run_topology_comparison(patch, shots=512)
+    assert len(topo_rows) == 4
+
+
+def test_staged_pass_manager_inspection_records_all_stages() -> None:
+    patch = build_heron_patch(patch_size=12)
+    stage_rows = inspect_staged_pipeline(build_star_ghz(6), patch.target, levels=(0, 3))
+    stages_l0 = [r.stage for r in stage_rows if r.optimization_level == 0]
+    stages_l3 = [r.stage for r in stage_rows if r.optimization_level == 3]
+    for expected in ("init", "layout", "routing", "translation", "optimization"):
+        assert expected in stages_l0
+        assert expected in stages_l3
+    final_l3 = [r for r in stage_rows if r.optimization_level == 3 and r.stage == "optimization"][0]
+    assert final_l3.swap_count == 0
+    assert final_l3.cz_count > 0
